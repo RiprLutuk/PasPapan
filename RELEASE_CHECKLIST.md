@@ -1,21 +1,23 @@
-# Release Checklist (SvelteKit + Rust + Podman)
+# Release checklist — Rust + SvelteKit
 
-Gunakan daftar periksa ini sebelum merilis versi baru **PasPapan** ke lingkungan produksi:
+Gunakan checklist ini untuk setiap rilis. Status beta tidak berarti semua data atau fitur Laravel telah dimigrasikan.
 
-## 1. Kualitas Kode & Pengujian
-- [ ] `cargo test --workspace` lulus tanpa error.
-- [ ] `bun run check` (`svelte-check`) menghasilkan `0 errors and 0 warnings`.
-- [ ] `bun run build` berhasil membangun bundle `@sveltejs/adapter-node`.
-- [ ] `bun run test:web` lulus seluruh pengujian desain, akses RBAC, brand assets, dan batasan cache PWA.
+## Validasi
 
-## 2. Konfigurasi Service & Environment
-- [ ] `apps/api/.env` memiliki `DATABASE_URL`, `APP_ORIGIN` (HTTPS origin produksi), dan `SESSION_COOKIE_SECURE=true`.
-- [ ] `apps/api/.env` mengonfigurasi Object Storage (`STORAGE_DRIVER=r2` / `s3` / `minio` atau `local` dengan persistent volume).
-- [ ] `apps/web/.env` memiliki `ORIGIN` dan `API_PROXY_TARGET` yang mengarah ke service `paspapan-api`.
+- [ ] `cargo fmt --check`, `cargo clippy --workspace -- -D warnings`, dan `cargo test --workspace` lulus.
+- [ ] `bun run check`, `bun run test:web`, `bun run build`, dan `ADAPTER=cloudflare bun run build` lulus.
+- [ ] Tes integrasi dijalankan pada database rewrite lokal terisolasi; hasil dan batas provider dicatat.
+- [ ] Batas yang belum selesai di `rust/MAP.md` dan `guides/rewrite-parity.md` ditinjau.
 
-## 3. Database & Migrasi
-- [ ] Backup database PostgreSQL telah diambil sebelum deployment.
-- [ ] Migrasi `apps/api/migrations/0001` s/d `0008` telah dijalankan (`paspapan-migrate` atau `AUTO_MIGRATE=true`).
+## Deployment
 
-## 4. Container & Runtime
-- [ ] Container `paspapan-db`, `paspapan-api`, dan `paspapan-web` berjalan sehat (`podman compose ps` / `GET /health` mengembalikan `{"status":"ok"}`).
+- [ ] Backup database, storage, dan konfigurasi privat diverifikasi; migrasi dicoba pada salinan sebelum production.
+- [ ] API dan worker berasal dari commit yang sama dan memakai storage serta konfigurasi production yang benar.
+- [ ] Frontend Pages dibangun dengan adapter Cloudflare; branch produksi Pages saat ini `rewrite/svelte-rust`.
+- [ ] Health API, halaman login, guard sesi, dan alur pengguna terpilih diverifikasi setelah deployment.
+- [ ] Rencana rollback memperhitungkan kompatibilitas skema dan menjaga data yang dibuat setelah backup.
+
+## Sebelum melepas Laravel
+
+- [ ] Importer dan rekonsiliasi pengguna, presensi, payroll, lampiran, dan data lain yang diperlukan selesai serta diverifikasi.
+- [ ] Pemilik layanan menerima batas fitur dan integrasi yang tersisa; backup lama masih dapat dipulihkan.

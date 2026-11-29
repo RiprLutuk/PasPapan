@@ -34,7 +34,7 @@ Contoh berikut memakai Podman rootless dengan `--network host`, sesuai topologi 
 
 ### Checkout dan konfigurasi privat
 
-Siapkan Git, Podman, sertifikat CA, dan `curl`. Database harus sudah tersedia. Clone repository ke direktori kerja operator jika belum ada, lalu gunakan branch `rewrite/svelte-rust`.
+Siapkan Git, Podman, sertifikat CA, dan `curl`. Database harus sudah tersedia. Branch utama kode adalah `main-vps`; deployment Pages/VPS yang sudah ada saat ini masih mengikuti `rewrite/svelte-rust`. Pastikan revisi yang dipilih sudah dipush ke branch deployment sebelum menjalankan perintah berikut.
 
 Simpan konfigurasi di luar checkout agar tidak tertimpa saat update:
 

@@ -1043,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "paspapan-adapters"
-version = "0.1.0"
+version = "6.0.0-beta.1"
 dependencies = [
  "base64",
  "hmac",
@@ -1057,7 +1057,7 @@ dependencies = [
 
 [[package]]
 name = "paspapan-api"
-version = "0.1.0"
+version = "6.0.0-beta.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1081,14 +1081,14 @@ dependencies = [
 
 [[package]]
 name = "paspapan-application"
-version = "0.1.0"
+version = "6.0.0-beta.1"
 dependencies = [
  "paspapan-domain",
 ]
 
 [[package]]
 name = "paspapan-contracts"
-version = "0.1.0"
+version = "6.0.0-beta.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1096,7 +1096,7 @@ dependencies = [
 
 [[package]]
 name = "paspapan-domain"
-version = "0.1.0"
+version = "6.0.0-beta.1"
 dependencies = [
  "serde",
  "uuid",
@@ -1104,7 +1104,7 @@ dependencies = [
 
 [[package]]
 name = "paspapan-worker"
-version = "0.1.0"
+version = "6.0.0-beta.1"
 dependencies = [
  "paspapan-adapters",
  "serde_json",

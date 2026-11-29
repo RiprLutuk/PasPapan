@@ -1,7 +1,7 @@
 {
     "private": true,
     "license": "AGPL-3.0-only",
-    "version": "5.0.2",
+    "version": "6.0.0-beta.1",
     "type": "module",
     "engines": {
         "node": ">=24",

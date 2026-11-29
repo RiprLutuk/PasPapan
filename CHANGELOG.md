@@ -1,15 +1,24 @@
 # Changelog
 
-## [5.0.0] — 2026-10-25
+## [6.0.0-beta.1] — 2026-11-29
 
-### Changed
-- **Arsitektur Baru (SvelteKit 3 + Rust Axum + PostgreSQL 18)**: Seluruh platform dimigrasikan penuh ke SvelteKit (`apps/web`) dan Rust (`apps/api`, `crates/*`) dengan PostgreSQL 18 (`pgcrypto`, `pg_trgm`, `citext`, `btree_gist`).
-- **Keamanan Komunikasi FE-BE (`API_INTERNAL_KEY` & `SESSION_SECRET`)**: Seluruh request `/v1/*` melewati proxy server SvelteKit dengan verifikasi *constant-time* header `x-paspapan-service-key` (`API_INTERNAL_KEY`) dan hashing sesi HMAC-SHA256 (`SESSION_SECRET`).
-- **Pemisahan Service FE & BE**: `apps/api` dan `apps/web` memiliki konfigurasi `.env` dan `Containerfile` terpisah serta diorkestrasi menggunakan **Podman Machine** (`compose.yaml`).
-- **Penghapusan Stack Legacy**: Seluruh kode PHP/Laravel, Livewire, Blade, serta modul Toko/POS & Commercial telah dihapus dari codebase.
+Rilis beta pertama untuk rewrite PasPapan dengan SvelteKit, Rust/Axum, worker Rust, dan PostgreSQL. Branch utama `main-vps` memakai rewrite; sumber Laravel sebelumnya dipertahankan pada `release/laravel-v5`. Rilis stabil Laravel terakhir adalah `v5.0.2`.
 
-### Added
-- **Multi-Driver Object Storage (`local` / `r2` / `s3` / `minio`)**: Adapter penyimpanan objek di `crates/adapters/src/storage.rs` dengan dukungan AWS Signature Version 4 (`AWS4-HMAC-SHA256`) presigned URL serta endpoint `/v1/files` dan `/v1/storage/config`.
-- **Absensi Dynamic QR 30-Detik + Geofence**: Validasi token QR dinamis yang berotasi setiap 30 detik dan radius koordinat GPS Haversine.
-- **Kalender Jadwal Admin & Karyawan**: Endpoint `GET/POST /v1/admin/shift-assignments` dan `POST /v1/admin/shift-assignments/delete` terintegrasi penuh dengan kalender `/admin/schedules`.
-- **Modul SDM, Payroll & Operasional End-to-End**: Endpoint `/v1/admin/overview`, `/v1/admin/attendances`, `/v1/admin/activity-logs`, `/v1/payrolls`, `/v1/admin/payrolls`, dan `/v1/workspace-records` beserta fitur ekspor CSV dan lampiran berkas.
+### Tersedia
+
+- Presensi QR/GPS, penjadwalan, pengajuan dan persetujuan, direktori karyawan, RBAC, payroll, dokumen HR, aset, pengumuman, serta sejumlah workspace operasional.
+- API Rust dan worker terpisah dari frontend SvelteKit, dengan PostgreSQL dan storage privat.
+- Penguatan transaksi POS, integritas presensi, akses ruang kolaborasi dan lampirannya, sesi realtime, serta sinkronisasi perangkat.
+- Pemeriksaan baca-saja sumber Laravel dan dry-run kandidat pemetaan akun.
+
+### Batas beta
+
+- Importer dan rekonsiliasi data historis Laravel belum selesai. Simpan database dan lampiran lama sampai migrasi diverifikasi.
+- Presensi offline dan antrean klien belum selesai; endpoint mutasi perangkat saat ini hanya mencatat mutasi.
+- Mentions, realtime kolaborasi yang lengkap, sebagian pelaporan operasional, dan entitlement POS masih terbuka.
+- Provider biometrik/tanda tangan memerlukan konfigurasi dan adapter yang kompatibel; attestation Android/iOS nyata belum disertifikasi.
+- Rincian cakupan dan bukti pemeriksaan: [rewrite parity](guides/rewrite-parity.md), [peta migrasi](rust/MAP.md), dan [migrasi data](guides/legacy-data-migration.md).
+
+## Laravel v5.0.2 dan sebelumnya
+
+Riwayat dan artefak rilis Laravel tetap tersedia di [GitHub Releases](https://github.com/RiprLutuk/PasPapan/releases) dan branch [release/laravel-v5](https://github.com/RiprLutuk/PasPapan/tree/release/laravel-v5).

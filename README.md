@@ -4,9 +4,11 @@
 
 # PasPapan
 
+**Versi 6.0.0-beta.1 — rewrite Rust + SvelteKit.** Beta ini dapat dicoba dan dideploy, tetapi belum menyertifikasi seluruh alur atau migrasi data Laravel. Simpan database dan penyimpanan lama sampai migrasi serta rekonsiliasi selesai.
+
 Platform operasional SDM untuk presensi GPS + QR dinamis, jadwal kerja, pengajuan, payroll, dan administrasi perusahaan. Frontend memakai **SvelteKit 3 / Svelte 5**, backend **Rust / Axum**, dan data disimpan di **PostgreSQL**.
 
-Repository ini berisi hasil rewrite Rust + Svelte. PHP/Laravel dan Capacitor bukan runtime aplikasi saat ini. Cakupan implementasi dan batas migrasi historis dicatat di [rewrite parity](guides/rewrite-parity.md).
+Branch utama `main-vps` berisi rewrite Rust + Svelte. Kode Laravel terakhir tersedia di [release/laravel-v5](https://github.com/RiprLutuk/PasPapan/tree/release/laravel-v5); rilis stabil Laravel terakhir adalah [v5.0.2](https://github.com/RiprLutuk/PasPapan/releases/tag/v5.0.2). Cakupan implementasi dan batas migrasi dicatat di [rewrite parity](guides/rewrite-parity.md) dan [peta migrasi](rust/MAP.md).
 
 ## Mulai dari sini
 
@@ -115,7 +117,7 @@ Pada Mac Apple Silicon, terminal dan toolchain harus memakai arsitektur yang ses
 ```bash
 git clone https://github.com/RiprLutuk/PasPapan.git
 cd PasPapan
-git switch rewrite/svelte-rust
+git switch main-vps
 bun install
 bun install --cwd apps/web --frozen-lockfile
 ```
@@ -247,7 +249,7 @@ Konfigurasi Pages yang direkomendasikan untuk monorepo ini:
 
 | Pengaturan | Nilai |
 | --- | --- |
-| Production branch | `rewrite/svelte-rust` |
+| Production branch Pages saat ini | `rewrite/svelte-rust` (terpisah dari branch utama `main-vps`) |
 | Root directory | `apps/web` |
 | Build command | `bun install --frozen-lockfile && bun run build` |
 | Build output | `.svelte-kit/cloudflare` |
@@ -261,7 +263,7 @@ Langkah lengkap build, bootstrap key, deploy API/worker, pemasangan domain, back
 
 ### CI/CD: yang otomatis dan yang belum
 
-- `.github/workflows/ci.yml` berisi pemeriksaan Rust dan FE pada push/PR, bukan job deployment VPS.
+- GitHub Actions saat ini dinonaktifkan di repository. Jalankan pemeriksaan lokal sebelum rilis.
 - Git integration Pages membangun FE saat branch production dipush, jika integrasi proyek Cloudflare aktif. Keberhasilan push tidak membuktikan build sudah selesai.
 - Deployment BE saat ini dilakukan terpisah memakai image dengan tag commit dan verifikasi health. Jangan menganggap push GitHub otomatis memperbarui VPS.
 - Untuk perubahan kontrak API, jaga kompatibilitas selama rollout dan periksa versi FE **serta** image API/worker.
