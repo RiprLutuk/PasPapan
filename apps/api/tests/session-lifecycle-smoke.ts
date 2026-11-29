@@ -45,7 +45,12 @@ try{
  const switchedCookie=switched.cookie.split(';')[0],next=await info(switchedCookie);
  assert.equal(next.expires_at,capped.expires_at);assert.equal(next.idle_timeout_seconds,capped.idle_timeout_seconds);checks+=2;
  await expired(cappedCookie);
- await call('/v1/auth/logout',switchedCookie,{},204);await expired(switchedCookie);
+	const stream=await fetch(base+'/v1/events/stream',{headers:{cookie:switchedCookie,...(process.env.API_INTERNAL_KEY?{'x-paspapan-service-key':process.env.API_INTERNAL_KEY}:{})}});
+	assert.equal(stream.status,200);const reader=stream.body!.getReader();
+	const initial=await reader.read();assert(!initial.done);assert(new TextDecoder().decode(initial.value).includes('event: pulse'));
+	await call('/v1/auth/logout',switchedCookie,{},204);
+	const afterLogout=await Promise.race([reader.read(),Bun.sleep(9000).then(()=>{throw new Error('event stream did not close after logout');})]);
+	assert.equal(afterLogout.done,true);checks+=3;await expired(switchedCookie);
 
 }finally{
  if(company)sql(`DELETE FROM audit_events WHERE company_id='${company}'; DELETE FROM companies WHERE id='${company}'`);

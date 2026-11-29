@@ -64,7 +64,14 @@ pub async fn import(
         if !historical {
             return Err(ApiError::BadRequest("cannot import future attendance"));
         }
-        let count=sqlx::query("INSERT INTO attendances(id,company_id,user_id,attendance_date,checked_in_at,checked_out_at) SELECT $1,id,$2,$3::date,($3::date+$4::time) AT TIME ZONE timezone,CASE WHEN $5::text IS NOT NULL THEN ($3::date+$5::time+CASE WHEN $6 THEN interval '1 day' ELSE interval '0' END) AT TIME ZONE timezone END FROM companies WHERE id=$7 ON CONFLICT(company_id,user_id,attendance_date) DO NOTHING")
+        let locked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM payroll_periods WHERE company_id=$1 AND status IN ('published','closed') AND $2::date BETWEEN period_start AND period_end)")
+            .bind(context.company_id).bind(&row.date).fetch_one(&mut *tx).await.map_err(database_error)?;
+        if locked {
+            return Err(ApiError::Conflict(
+                "attendance import is locked because payroll for this date is published",
+            ));
+        }
+        let count=sqlx::query("INSERT INTO attendances(id,company_id,user_id,attendance_date,checked_in_at,checked_out_at) SELECT $1,id,$2,$3::date,($3::date+$4::time) AT TIME ZONE timezone,CASE WHEN $5::text IS NOT NULL THEN ($3::date+$5::time+CASE WHEN $6 THEN interval '1 day' ELSE interval '0' END) AT TIME ZONE timezone END FROM companies WHERE id=$7 ON CONFLICT(company_id,user_id,attendance_date,session_index) DO NOTHING")
             .bind(Uuid::now_v7()).bind(target).bind(&row.date).bind(&row.check_in).bind(&row.check_out).bind(row.crosses_midnight).bind(context.company_id).execute(&mut *tx).await.map_err(database_error)?.rows_affected();
         if count != 1 {
             return Err(ApiError::Conflict(

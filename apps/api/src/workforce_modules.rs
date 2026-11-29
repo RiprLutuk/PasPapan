@@ -926,7 +926,11 @@ pub async fn events_stream(
     let context = authenticated_context(&state.pool, &headers).await?;
     let stream = async_stream::stream! {
         loop {
-            let data = match event_pulse(&state, &context).await {
+            let current = match authenticated_context(&state.pool, &headers).await {
+                Ok(current) if current.user_id == context.user_id && current.company_id == context.company_id => current,
+                _ => break,
+            };
+            let data = match event_pulse(&state, &current).await {
                 Ok(pulse) => format!("event: pulse\ndata: {pulse}\n\n"),
                 Err(_) => "event: pulse\ndata: {\"status\":\"temporary_unavailable\"}\n\n".to_owned(),
             };

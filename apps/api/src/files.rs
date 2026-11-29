@@ -190,6 +190,12 @@ pub async fn download_file(
              SELECT 1 FROM hr_document_requests d
              WHERE d.company_id=private_files.company_id AND d.file_id=private_files.id
              AND (d.user_id=$4 OR $7)
+         ) OR EXISTS (
+             SELECT 1 FROM collaboration_messages msg
+             JOIN collaboration_threads t ON t.id=msg.thread_id AND t.company_id=msg.company_id
+             JOIN collaboration_thread_members m ON m.thread_id=t.id AND m.company_id=t.company_id
+             WHERE msg.company_id=private_files.company_id AND msg.file_id=private_files.id
+               AND m.user_id=$4 AND t.archived_at IS NULL
          ))",
     )
     .bind(context.company_id)

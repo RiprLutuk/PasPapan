@@ -24,7 +24,7 @@ corresponding API and web checks pass.
 | 2 | Reporting/export | `routes/web/admin/reports.php` | done | Attendance/payroll/leave/accounting CSV/PDF and recurring schedules are native; the worker attaches the requested export to scheduled email |
 | 3 | Toko POS | `app/Livewire/Admin/TokoPosAddon.Source.php` | in progress | Products, stock, multi-item checkout, discount/tax, refund, and server-generated receipt PDF are native; enterprise add-on enforcement remains |
 | 3 | Commercial workspace | `app/Livewire/Admin/CommercialWorkspace.php` | done | Customer, quote/invoice/vendor bill, payments, ledger bridge, approval note, and server-generated document PDF are native |
-| 3 | Device/offline API | `routes/api.php` | in progress | Expiring device credential, atomic idempotency cursor, stale-cursor conflict response, and media queue exist; client-side durable offline queue remains |
+| 3 | Device/offline API | `routes/api.php`, `app/Services/Attendance/OfflineAttendanceSyncService.php` | in progress | Device registration, credential rotation, idempotent mutation recording, cursor conflicts, and media queue exist. Mutations are only recorded: legacy offline attendance processing and a durable client queue remain unimplemented |
 
 ## Explicitly out of scope until a unit is complete
 

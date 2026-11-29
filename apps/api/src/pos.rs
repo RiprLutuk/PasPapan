@@ -1,6 +1,7 @@
 use super::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Product {
@@ -77,29 +78,44 @@ pub async fn sale(
 ) -> Result<Json<Value>, ApiError> {
     let c = ctx(&s, &h, true).await?;
     if b.lines.is_empty()
+        || b.lines.len() > 200
         || b.lines.iter().any(|x| x.quantity <= 0)
         || b.discount_cents < 0
         || b.tax_cents < 0
     {
         return Err(ApiError::BadRequest("invalid sale"));
     }
+    let mut quantities = BTreeMap::<Uuid, i32>::new();
+    for line in b.lines {
+        let quantity = quantities.entry(line.product_id).or_default();
+        *quantity = quantity
+            .checked_add(line.quantity)
+            .ok_or(ApiError::BadRequest("invalid sale quantity"))?;
+    }
     let mut tx = s.pool.begin().await.map_err(database_error)?;
     let mut lines = Vec::new();
     let mut total = 0i64;
-    for x in b.lines {
-        let row=sqlx::query_as::<_,(String,i64,i32)>("SELECT name,price_cents,stock_qty FROM pos_products WHERE id=$1 AND company_id=$2 AND is_active FOR UPDATE").bind(x.product_id).bind(c.company_id).fetch_optional(&mut *tx).await.map_err(database_error)?.ok_or(ApiError::BadRequest("product not found"))?;
-        if row.2 < x.quantity {
+    for (product_id, quantity) in quantities {
+        let row=sqlx::query_as::<_,(String,i64,i32)>("SELECT name,price_cents,stock_qty FROM pos_products WHERE id=$1 AND company_id=$2 AND is_active FOR UPDATE").bind(product_id).bind(c.company_id).fetch_optional(&mut *tx).await.map_err(database_error)?.ok_or(ApiError::BadRequest("product not found"))?;
+        if row.2 < quantity {
             return Err(ApiError::BadRequest("insufficient stock"));
         }
-        let line_total = row.1 * x.quantity as i64;
-        total += line_total;
-        lines.push((x.product_id, row.0, row.1, x.quantity, line_total));
+        let line_total = row
+            .1
+            .checked_mul(i64::from(quantity))
+            .ok_or(ApiError::BadRequest("sale total too large"))?;
+        total = total
+            .checked_add(line_total)
+            .ok_or(ApiError::BadRequest("sale total too large"))?;
+        lines.push((product_id, row.0, row.1, quantity, line_total));
     }
     if b.discount_cents > total {
         return Err(ApiError::BadRequest("discount exceeds subtotal"));
     }
     let subtotal = total;
-    total = subtotal - b.discount_cents + b.tax_cents;
+    total = (subtotal - b.discount_cents)
+        .checked_add(b.tax_cents)
+        .ok_or(ApiError::BadRequest("sale total too large"))?;
     let id = Uuid::now_v7();
     let receipt = format!("POS-{}", id.simple());
     sqlx::query("INSERT INTO pos_sales(id,company_id,receipt_number,subtotal_cents,discount_cents,tax_cents,total_cents,payment_method,cashier_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)").bind(id).bind(c.company_id).bind(&receipt).bind(subtotal).bind(b.discount_cents).bind(b.tax_cents).bind(total).bind(b.payment_method.trim()).bind(c.user_id).execute(&mut *tx).await.map_err(database_error)?;

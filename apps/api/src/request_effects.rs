@@ -119,7 +119,7 @@ pub async fn apply(
             .ok_or(ApiError::BadRequest(
                 "correction details are missing; resubmit request",
             ))?;
-        sqlx::query("INSERT INTO attendances(id,company_id,user_id,attendance_date,checked_in_at,checked_out_at) SELECT $1,id,$2,$3::date,($3::date+$4::time) AT TIME ZONE timezone,($3::date+$5::time+CASE WHEN $6::boolean THEN interval '1 day' ELSE interval '0 day' END) AT TIME ZONE timezone FROM companies WHERE id=$7 ON CONFLICT(company_id,user_id,attendance_date) DO UPDATE SET checked_in_at=EXCLUDED.checked_in_at,checked_out_at=EXCLUDED.checked_out_at,updated_at=now()")
+        sqlx::query("INSERT INTO attendances(id,company_id,user_id,attendance_date,checked_in_at,checked_out_at) SELECT $1,id,$2,$3::date,($3::date+$4::time) AT TIME ZONE timezone,($3::date+$5::time+CASE WHEN $6::boolean THEN interval '1 day' ELSE interval '0 day' END) AT TIME ZONE timezone FROM companies WHERE id=$7 ON CONFLICT(company_id,user_id,attendance_date,session_index) DO UPDATE SET checked_in_at=EXCLUDED.checked_in_at,checked_out_at=EXCLUDED.checked_out_at,updated_at=now()")
             .bind(Uuid::now_v7()).bind(user).bind(&date).bind(starts).bind(ends).bind(details["crosses_midnight"].as_bool().unwrap_or(false)).bind(context.company_id).execute(&mut **tx).await.map_err(database_error)?;
     }
     if kind == "shift_swap" {

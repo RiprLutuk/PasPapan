@@ -1006,7 +1006,7 @@ async fn today_attendance_for(
                 COALESCE(attendances.shift_snapshot->>'ends_at', shifts.ends_at::text), \
                 attendances.work_mode, \
                 COALESCE((attendances.shift_snapshot->>'crosses_midnight')::boolean, shifts.crosses_midnight, false), \
-                COALESCE(attendances.session_index, 1), \
+                COALESCE(attendances.session_index, 1::smallint), \
                 CASE WHEN attendances.checked_in_at IS NOT NULL AND attendances.checked_out_at IS NULL \
                      AND COALESCE((attendances.shift_snapshot->>'crosses_midnight')::boolean, shifts.crosses_midnight, false) \
                      THEN to_char(((attendances.attendance_date + COALESCE((attendances.shift_snapshot->>'ends_at')::time, shifts.ends_at) + make_interval(mins => attendances.checkout_grace_minutes)) AT TIME ZONE COALESCE(attendances.attendance_timezone, companies.timezone)), 'YYYY-MM-DD HH24:MI') END \
@@ -1020,7 +1020,7 @@ async fn today_attendance_for(
                  OR (a.attendance_date=(NOW() AT TIME ZONE companies.timezone)::date-1 AND a.checked_out_at IS NULL \
                      AND COALESCE((a.shift_snapshot->>'crosses_midnight')::boolean, prior_shift.crosses_midnight, false) \
                      AND NOW() <= ((a.attendance_date + COALESCE((a.shift_snapshot->>'ends_at')::time, prior_shift.ends_at) + make_interval(mins => a.checkout_grace_minutes)) AT TIME ZONE COALESCE(a.attendance_timezone, companies.timezone))) \
-             ) ORDER BY a.attendance_date DESC LIMIT 1 \
+             ) ORDER BY a.attendance_date DESC, a.session_index DESC LIMIT 1 \
          ) attendances ON TRUE \
          LEFT JOIN shift_assignments ON shift_assignments.company_id = companies.id \
              AND shift_assignments.user_id = $1 \
@@ -1088,6 +1088,13 @@ async fn check_in(
         return Err(ApiError::BadRequest("invalid location accuracy"));
     }
     let mut transaction = state.pool.begin().await.map_err(database_error)?;
+    // Serialize the open-session check with other check-ins for this employee.
+    sqlx::query("SELECT user_id FROM company_memberships WHERE company_id=$1 AND user_id=$2 FOR NO KEY UPDATE")
+        .bind(context.company_id)
+        .bind(context.user_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(database_error)?;
     // Never open a second workday on top of a forgotten checkout. The employee
     // must first complete the eligible overnight checkout or submit a reviewed
     // correction, keeping payroll hours and audit history trustworthy.
@@ -2372,6 +2379,10 @@ fn is_date(value: &str) -> bool {
 fn is_month(value: &str) -> bool {
     value.len() == 7
         && value.as_bytes().get(4) == Some(&b'-')
+        && value
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| i == 4 || b.is_ascii_digit())
         && value[0..4].parse::<u32>().is_ok_and(|y| y > 0)
         && value[5..7]
             .parse::<u32>()
@@ -2658,6 +2669,16 @@ fn database_error(error: sqlx::Error) -> ApiError {
 mod tests {
     use super::*;
     use axum::http::HeaderMap;
+
+    #[test]
+    fn month_values_require_four_digit_year_and_valid_month() {
+        assert!(is_month("2026-11"));
+        for value in [
+            "+001-01", "0000-01", "2026-00", "2026-13", "2026-1", "é26-01",
+        ] {
+            assert!(!is_month(value), "accepted {value}");
+        }
+    }
 
     #[test]
     fn time_values_reject_out_of_range_and_unicode_input() {

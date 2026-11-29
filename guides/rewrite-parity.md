@@ -5,7 +5,7 @@ Matriks ini mencatat workflow rewrite yang terhubung ke BE dan FE beserta batas 
 | Domain | Implementasi saat ini | Batas operasional dan konfigurasi |
 | --- | --- | --- |
 | Akun dan RBAC | Login, reset password, profil, sesi, role/grant/deny, izin per domain, pembatasan autentikasi di DB, pemilihan tenant dan rotasi sesi | Pembatasan autentikasi memakai jendela 15 menit; pemilihan tenant terikat sesi |
-| Presensi | GPS, QR dinamis, riwayat, pagination/filter server, ekspor CSV lintas halaman, impor JSON dengan dry-run atomik, realisasi koreksi | Ekspor masih disusun di browser per batch; belum streaming jutaan baris. Impor maksimal 200 baris per batch dan tidak menimpa data |
+| Presensi | GPS, QR dinamis, riwayat, pagination/filter server, ekspor CSV lintas halaman, impor JSON dengan dry-run atomik, realisasi koreksi | Ekspor masih disusun di browser per batch; belum streaming jutaan baris. Impor maksimal 200 baris, tidak menimpa data, dan menolak tanggal dengan payroll yang sudah dipublikasikan atau ditutup |
 | Shift | Master shift, penugasan, kalender, jadwal pribadi, persetujuan rekan, pertukaran otomatis dengan deteksi jadwal berubah | Pertukaran hanya satu hari dan dua jadwal yang sudah ditetapkan |
 | Pengajuan | Tujuh jenis, dua tahap persetujuan, pembatalan, lampiran privat, buku pencairan dan cicilan, WFH terhubung presensi | Buku pembayaran mencatat transaksi eksternal, tidak mentransfer uang. Tidak ada pemotongan kasbon otomatis ke payroll |
 | Cuti | Jenis/kuota, pengecualian, reservasi, kalender hari kerja/libur, snapshot hari terpakai, carry-over tahunan yang ditetapkan admin | Carry-over ditetapkan eksplisit; belum transfer otomatis sisa tahun sebelumnya atau kedaluwarsa tengah tahun |

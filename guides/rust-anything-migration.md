@@ -8,8 +8,10 @@ Laravel/Livewire ke Rust.
 ## Batas tool saat ini
 
 `rust-anything analyze` dapat membaca PHP dan memetakan risiko migrasi. Namun
-bridge unit PHP ke Rust/FFI belum tersedia. Subcommand `app` pada versi saat ini
-berfokus pada CLI, bukan merekam HTTP server Laravel secara langsung.
+bridge unit PHP ke Rust/FFI belum tersedia. `app record --http` dan `app replay`
+dapat merekam dan membandingkan respons HTTP, tetapi membutuhkan Laravel yang
+berjalan dengan fixture dan layanan terisolasi. Replay belum dilakukan untuk
+seluruh workflow PasPapan, sehingga belum membuktikan parity menyeluruh.
 
 Karena itu, sumber kebenaran parity PasPapan adalah:
 

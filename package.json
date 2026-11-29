@@ -20,6 +20,7 @@
         "test:integration": "bun --env-file=apps/api/.env scripts/test-api-integration.ts",
         "seed:demo": "cargo run -p paspapan-api --bin seed_local",
         "migration:preflight": "bun --env-file=apps/api/.env scripts/legacy-preflight.ts",
+        "migration:plan-users": "bun --env-file=apps/api/.env scripts/legacy-user-plan.ts",
         "podman:init": "bash scripts/podman-machine.sh init",
         "podman:up": "bash scripts/podman-machine.sh up",
         "podman:down": "bash scripts/podman-machine.sh down",

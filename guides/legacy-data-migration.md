@@ -11,6 +11,21 @@ bun test scripts/legacy-preflight.test.ts
 
 Laporan memuat jumlah data, hambatan pemetaan dan kebutuhan rekonsiliasi. Pemeriksaan lokal pada `absensi_pg17`, perusahaan 1, menemukan 35 akun, 3.540 presensi, 37 payroll, 6 reimbursement dan 0 jadwal. Sumber tidak diubah.
 
+Untuk menyiapkan pemetaan akun, tetapkan `MIGRATION_TARGET_DATABASE_URL` pada environment privat
+dan jalankan:
+
+```sh
+bun run migration:plan-users --company-id 1 --target-company-id <uuid-tenant-tujuan>
+```
+
+Perintah ini membaca kedua database dalam transaksi read-only, menampilkan jumlah dan kandidat
+pasangan ID tanpa nama, email, password, atau hash, dan tidak mengimpor data. Kandidat hanya
+dibuat jika email dan NIP cocok secara unik dengan akun dalam tenant tujuan. Email yang sudah
+dipakai di tenant lain, kode yang bentrok, atau sumber yang tidak lengkap dihitung sebagai
+konflik. Kedua database dibaca pada waktu terpisah: jalankan ulang setelah perubahan dan jangan
+memperlakukan hasil sebagai snapshot atomik atau persetujuan impor. Lindungi laporan karena ID
+tetap dapat dihubungkan ke data internal.
+
 Sebelum membuat importer apply, tentukan:
 
 - Tenant tujuan dan mapping ID lama ke UUID baru yang tersimpan dalam batch/jurnal agar retry idempoten.

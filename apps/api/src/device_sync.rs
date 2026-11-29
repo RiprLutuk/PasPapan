@@ -63,9 +63,9 @@ pub async fn register(
     let hash = digest(&b.device_key);
     let id = Uuid::now_v7();
     let issued = credential();
-    let device_id=sqlx::query_scalar::<_,Uuid>("INSERT INTO device_sync_devices(id,company_id,user_id,device_key_hash,label,platform,credential_hash,credential_expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,NOW()+INTERVAL '30 days') ON CONFLICT(company_id,device_key_hash) DO UPDATE SET last_seen_at=NOW(),label=EXCLUDED.label,platform=EXCLUDED.platform,credential_hash=EXCLUDED.credential_hash,credential_expires_at=EXCLUDED.credential_expires_at,revoked_at=NULL RETURNING id").bind(id).bind(c.company_id).bind(c.user_id).bind(hash).bind(b.label.trim()).bind(b.platform.trim()).bind(digest(&issued)).fetch_one(&s.pool).await.map_err(database_error)?;
+    let (device_id, cursor)=sqlx::query_as::<_,(Uuid,i64)>("INSERT INTO device_sync_devices(id,company_id,user_id,device_key_hash,label,platform,credential_hash,credential_expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,NOW()+INTERVAL '30 days') ON CONFLICT(company_id,device_key_hash) DO UPDATE SET last_seen_at=NOW(),label=EXCLUDED.label,platform=EXCLUDED.platform,credential_hash=EXCLUDED.credential_hash,credential_expires_at=EXCLUDED.credential_expires_at,revoked_at=NULL WHERE device_sync_devices.user_id=EXCLUDED.user_id RETURNING id,last_cursor").bind(id).bind(c.company_id).bind(c.user_id).bind(hash).bind(b.label.trim()).bind(b.platform.trim()).bind(digest(&issued)).fetch_optional(&s.pool).await.map_err(database_error)?.ok_or(ApiError::Conflict("device key belongs to another user"))?;
     Ok(Json(
-        json!({"device_id":device_id,"cursor":0,"credential":issued,"credential_expires_in_days":30}),
+        json!({"device_id":device_id,"cursor":cursor,"credential":issued,"credential_expires_in_days":30}),
     ))
 }
 pub async fn mutate(
@@ -80,18 +80,33 @@ pub async fn mutate(
     {
         return Err(ApiError::BadRequest("invalid mutation"));
     }
-    let device=sqlx::query_scalar::<_,Uuid>("SELECT id FROM device_sync_devices WHERE company_id=$1 AND user_id=$2 AND device_key_hash=$3 AND credential_hash=$4 AND credential_expires_at>NOW() AND revoked_at IS NULL").bind(c.company_id).bind(c.user_id).bind(digest(&b.device_key)).bind(digest(&b.credential)).fetch_optional(&s.pool).await.map_err(database_error)?.ok_or(ApiError::Unauthorized)?;
     // Keep the cursor check, idempotency insert, and cursor advance in one transaction.
     // A `FOR UPDATE` query outside a transaction releases its lock at statement end,
     // which can otherwise admit two stale offline mutations concurrently.
     let mut transaction = s.pool.begin().await.map_err(database_error)?;
-    let current = sqlx::query_scalar::<_, i64>(
-        "SELECT last_cursor FROM device_sync_devices WHERE id=$1 FOR UPDATE",
+    let (device, current) = sqlx::query_as::<_, (Uuid,i64)>(
+        "SELECT id,last_cursor FROM device_sync_devices WHERE company_id=$1 AND user_id=$2 AND device_key_hash=$3 AND credential_hash=$4 AND credential_expires_at>NOW() AND revoked_at IS NULL FOR UPDATE",
     )
-    .bind(device)
-    .fetch_one(&mut *transaction)
+    .bind(c.company_id).bind(c.user_id).bind(digest(&b.device_key)).bind(digest(&b.credential))
+    .fetch_optional(&mut *transaction)
     .await
-    .map_err(database_error)?;
+    .map_err(database_error)?.ok_or(ApiError::Unauthorized)?;
+    let existing = sqlx::query_as::<_, (Uuid,String,Uuid,Value)>("SELECT id,resource_type,resource_id,payload FROM device_sync_mutations WHERE device_id=$1 AND idempotency_key=$2")
+        .bind(device).bind(b.idempotency_key.trim()).fetch_optional(&mut *transaction).await.map_err(database_error)?;
+    if let Some((id, resource_type, resource_id, payload)) = existing {
+        if resource_type != b.resource_type.trim()
+            || resource_id != b.resource_id
+            || payload != b.payload
+        {
+            return Err(ApiError::Conflict(
+                "idempotency key already used for a different mutation",
+            ));
+        }
+        transaction.commit().await.map_err(database_error)?;
+        return Ok(Json(
+            json!({"mutation_id":id,"cursor":current,"duplicate":true,"conflict":false}),
+        ));
+    }
     if let Some(base) = b.base_cursor
         && base != current
     {

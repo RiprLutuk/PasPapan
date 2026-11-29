@@ -43,7 +43,7 @@ pub async fn list(
     headers: axum::http::HeaderMap,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let context = context(&state, &headers, false).await?;
-    let rows=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('id',t.id,'title',t.title,'kind',t.kind,'project_id',t.project_id,'created_at',t.created_at,'members',COALESCE((SELECT jsonb_agg(jsonb_build_object('id',u.id,'full_name',u.full_name,'role',m.role)) FROM collaboration_thread_members m JOIN users u ON u.id=m.user_id WHERE m.thread_id=t.id),'[]'::jsonb),'messages',COALESCE((SELECT jsonb_agg(message ORDER BY created_at) FROM (SELECT jsonb_build_object('id',x.id,'body',x.body,'created_at',x.created_at,'author_name',u.full_name,'file_id',x.file_id) AS message,x.created_at FROM collaboration_messages x JOIN users u ON u.id=x.author_id WHERE x.thread_id=t.id ORDER BY x.created_at DESC LIMIT 80) latest),'[]'::jsonb)) FROM collaboration_threads t WHERE t.company_id=$1 AND t.archived_at IS NULL ORDER BY t.updated_at DESC LIMIT 100").bind(context.company_id).fetch_all(&state.pool).await.map_err(database_error)?;
+    let rows=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('id',t.id,'title',t.title,'kind',t.kind,'project_id',t.project_id,'created_at',t.created_at,'members',COALESCE((SELECT jsonb_agg(jsonb_build_object('id',u.id,'full_name',u.full_name,'role',m.role)) FROM collaboration_thread_members m JOIN users u ON u.id=m.user_id WHERE m.thread_id=t.id),'[]'::jsonb),'messages',COALESCE((SELECT jsonb_agg(message ORDER BY created_at) FROM (SELECT jsonb_build_object('id',x.id,'body',x.body,'created_at',x.created_at,'author_name',u.full_name,'file_id',x.file_id) AS message,x.created_at FROM collaboration_messages x JOIN users u ON u.id=x.author_id WHERE x.thread_id=t.id ORDER BY x.created_at DESC LIMIT 80) latest),'[]'::jsonb)) FROM collaboration_threads t WHERE t.company_id=$1 AND t.archived_at IS NULL AND EXISTS(SELECT 1 FROM collaboration_thread_members access WHERE access.thread_id=t.id AND access.company_id=$1 AND access.user_id=$2) ORDER BY t.updated_at DESC LIMIT 100").bind(context.company_id).bind(context.user_id).fetch_all(&state.pool).await.map_err(database_error)?;
     Ok(Json(rows))
 }
 pub async fn mine(
@@ -61,7 +61,7 @@ pub async fn mark_read(
 ) -> Result<Json<Value>, ApiError> {
     require_trusted_origin(&headers, &state.app_origin)?;
     let context = authenticated_context(&state.pool, &headers).await?;
-    let changed = sqlx::query("UPDATE collaboration_thread_members SET last_read_at=NOW() WHERE thread_id=$1 AND company_id=$2 AND user_id=$3")
+    let changed = sqlx::query("UPDATE collaboration_thread_members SET last_read_at=NOW() WHERE thread_id=$1 AND company_id=$2 AND user_id=$3 AND EXISTS(SELECT 1 FROM collaboration_threads t WHERE t.id=$1 AND t.company_id=$2 AND t.archived_at IS NULL)")
         .bind(id).bind(context.company_id).bind(context.user_id).execute(&state.pool).await.map_err(database_error)?.rows_affected();
     if changed == 0 {
         return Err(ApiError::Forbidden);
@@ -135,7 +135,7 @@ pub async fn post_message(
         return Err(ApiError::BadRequest("invalid message"));
     }
     let mut tx = state.pool.begin().await.map_err(database_error)?;
-    let member=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM collaboration_thread_members WHERE thread_id=$1 AND company_id=$2 AND user_id=$3)").bind(id).bind(context.company_id).bind(context.user_id).fetch_one(&mut *tx).await.map_err(database_error)?;
+    let member=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM collaboration_thread_members m JOIN collaboration_threads t ON t.id=m.thread_id AND t.company_id=m.company_id WHERE m.thread_id=$1 AND m.company_id=$2 AND m.user_id=$3 AND t.archived_at IS NULL)").bind(id).bind(context.company_id).bind(context.user_id).fetch_one(&mut *tx).await.map_err(database_error)?;
     if !member {
         return Err(ApiError::Forbidden);
     }
@@ -177,7 +177,7 @@ pub async fn post_my_message(
         return Err(ApiError::BadRequest("invalid message"));
     }
     let mut tx = state.pool.begin().await.map_err(database_error)?;
-    let member=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM collaboration_thread_members WHERE thread_id=$1 AND company_id=$2 AND user_id=$3)").bind(id).bind(context.company_id).bind(context.user_id).fetch_one(&mut *tx).await.map_err(database_error)?;
+    let member=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM collaboration_thread_members m JOIN collaboration_threads t ON t.id=m.thread_id AND t.company_id=m.company_id WHERE m.thread_id=$1 AND m.company_id=$2 AND m.user_id=$3 AND t.archived_at IS NULL)").bind(id).bind(context.company_id).bind(context.user_id).fetch_one(&mut *tx).await.map_err(database_error)?;
     if !member {
         return Err(ApiError::Forbidden);
     }
@@ -204,7 +204,7 @@ pub async fn meetings(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let context = authenticated_context(&state.pool, &headers).await?;
-    let member=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM collaboration_thread_members WHERE thread_id=$1 AND company_id=$2 AND user_id=$3)").bind(id).bind(context.company_id).bind(context.user_id).fetch_one(&state.pool).await.map_err(database_error)?;
+    let member=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM collaboration_thread_members m JOIN collaboration_threads t ON t.id=m.thread_id AND t.company_id=m.company_id WHERE m.thread_id=$1 AND m.company_id=$2 AND m.user_id=$3 AND t.archived_at IS NULL)").bind(id).bind(context.company_id).bind(context.user_id).fetch_one(&state.pool).await.map_err(database_error)?;
     if !member {
         return Err(ApiError::Forbidden);
     }
@@ -226,7 +226,7 @@ pub async fn create_meeting(
     {
         return Err(ApiError::BadRequest("invalid meeting details"));
     }
-    let member=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM collaboration_thread_members WHERE thread_id=$1 AND company_id=$2 AND user_id=$3)").bind(id).bind(context.company_id).bind(context.user_id).fetch_one(&state.pool).await.map_err(database_error)?;
+    let member=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM collaboration_thread_members m JOIN collaboration_threads t ON t.id=m.thread_id AND t.company_id=m.company_id WHERE m.thread_id=$1 AND m.company_id=$2 AND m.user_id=$3 AND t.archived_at IS NULL)").bind(id).bind(context.company_id).bind(context.user_id).fetch_one(&state.pool).await.map_err(database_error)?;
     if !member {
         return Err(ApiError::Forbidden);
     }
