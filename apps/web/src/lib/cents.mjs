@@ -9,3 +9,12 @@ export function formatCents(value) {
   const fraction = digits.slice(-2);
   return `${negative && !/^0+$/.test(digits) ? '-' : ''}Rp ${whole}${fraction === '00' ? '' : ',' + fraction}`;
 }
+
+/** @param {string} value @returns {number | null} */
+export function rupiahToCents(value) {
+  if (value.length > 32) return null;
+  const match = /^(\d+)(?:[.,](\d{1,2}))?$/.exec(value.trim());
+  if (!match) return null;
+  const result = BigInt(match[1]) * 100n + BigInt((match[2] ?? '').padEnd(2, '0'));
+  return result <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(result) : null;
+}
