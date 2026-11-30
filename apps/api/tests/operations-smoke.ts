@@ -690,6 +690,12 @@ try {
 	assert.deepEqual(concurrent.map(response=>response.status).sort(),[200,409]);
 	assert.equal(sql(`SELECT count(*) FROM attendances WHERE company_id='${admin.company}' AND user_id='${employee.id}' AND checked_in_at IS NOT NULL AND checked_out_at IS NULL`),'1');
 	assert.equal(sql(`SELECT work_mode FROM attendances WHERE company_id='${admin.company}' AND user_id='${employee.id}' AND attendance_date='${today}'`),'wfh');
+	const activeId=sql(`SELECT id FROM attendances WHERE company_id='${admin.company}' AND user_id='${employee.id}' AND checked_out_at IS NULL`);
+	const originalLocalTime=sql(`SELECT to_char(checked_in_at AT TIME ZONE attendance_timezone,'HH24:MI') FROM attendances WHERE id='${activeId}'`);
+	sql(`UPDATE companies SET timezone='UTC' WHERE id='${admin.company}'`);
+	assert.equal((await call('/v1/attendance/today',worker.cookie)).body.check_in_time,originalLocalTime);
+	assert.equal((await call('/v1/admin/overview',admin.cookie)).body.recent_attendances.find((a:any)=>a.id===activeId).checked_in_at,originalLocalTime);
+	sql(`UPDATE companies SET timezone='Asia/Jakarta' WHERE id='${admin.company}'`);
 	const todayPayroll=(await call('/v1/admin/payrolls',admin.cookie,{period_start:today,period_end:today,status:'draft',user_id:employee.id,gross_amount:1000,deduction_amount:0},201)).body;
 	let todayPeriod=(await call('/v1/payrolls',admin.cookie)).body.periods.find((p:any)=>p.id===todayPayroll.period_id);
 	await call('/v1/admin/payrolls',admin.cookie,{period_start:today,period_end:today,status:'published',version:todayPeriod.version},409);

@@ -115,8 +115,8 @@ pub async fn overview(
             'id', a.id,
             'full_name', u.full_name,
             'date', a.attendance_date::text,
-            'checked_in_at', to_char(a.checked_in_at AT TIME ZONE c.timezone, 'HH24:MI'),
-            'checked_out_at', to_char(a.checked_out_at AT TIME ZONE c.timezone, 'HH24:MI'),
+            'checked_in_at', to_char(a.checked_in_at AT TIME ZONE COALESCE(a.attendance_timezone,c.timezone), 'HH24:MI'),
+            'checked_out_at', to_char(a.checked_out_at AT TIME ZONE COALESCE(a.attendance_timezone,c.timezone), 'HH24:MI'),
             'location_name', COALESCE(l.name, 'Lokasi kerja')
         )
         FROM attendances a

@@ -1018,7 +1018,7 @@ async fn attendance_exceptions(
            SELECT 'open_checkout'::text kind,a.id,u.full_name,a.attendance_date::text work_date,a.checked_in_at::text occurred_at, \
                   'Checkout belum tercatat; minta koreksi atau selesaikan bila masih dalam batas shift.'::text detail \
            FROM attendances a JOIN users u ON u.id=a.user_id JOIN companies c ON c.id=a.company_id \
-           WHERE a.company_id=$1 AND a.checked_in_at IS NOT NULL AND a.checked_out_at IS NULL AND a.attendance_date < (NOW() AT TIME ZONE c.timezone)::date \
+           WHERE a.company_id=$1 AND a.checked_in_at IS NOT NULL AND a.checked_out_at IS NULL AND a.attendance_date < (NOW() AT TIME ZONE COALESCE(a.attendance_timezone,c.timezone))::date \
            UNION ALL \
            SELECT 'late_checkout',a.id,u.full_name,a.attendance_date::text,a.checked_out_at::text, \
                   'Checkout tercatat setelah batas recovery shift.' FROM attendances a JOIN users u ON u.id=a.user_id \
@@ -1063,8 +1063,8 @@ async fn today_attendance_for(
         ),
     >(
         "SELECT COALESCE(attendances.attendance_date, (NOW() AT TIME ZONE companies.timezone)::date)::text, \
-                to_char(attendances.checked_in_at AT TIME ZONE companies.timezone, 'HH24:MI'), \
-                to_char(attendances.checked_out_at AT TIME ZONE companies.timezone, 'HH24:MI'), \
+                to_char(attendances.checked_in_at AT TIME ZONE COALESCE(attendances.attendance_timezone,companies.timezone), 'HH24:MI'), \
+                to_char(attendances.checked_out_at AT TIME ZONE COALESCE(attendances.attendance_timezone,companies.timezone), 'HH24:MI'), \
                 COALESCE(attendances.shift_snapshot->>'name', shifts.name), \
                 COALESCE(attendances.shift_snapshot->>'starts_at', shifts.starts_at::text), \
                 COALESCE(attendances.shift_snapshot->>'ends_at', shifts.ends_at::text), \
@@ -1080,8 +1080,8 @@ async fn today_attendance_for(
              LEFT JOIN shift_assignments prior_assignment ON prior_assignment.company_id=a.company_id AND prior_assignment.user_id=a.user_id AND prior_assignment.work_date=a.attendance_date \
              LEFT JOIN shifts prior_shift ON prior_shift.id=prior_assignment.shift_id \
              WHERE a.company_id=companies.id AND a.user_id=$1 AND ( \
-                 a.attendance_date=(NOW() AT TIME ZONE companies.timezone)::date \
-                 OR (a.attendance_date=(NOW() AT TIME ZONE companies.timezone)::date-1 AND a.checked_out_at IS NULL \
+                 a.attendance_date=(NOW() AT TIME ZONE COALESCE(a.attendance_timezone,companies.timezone))::date \
+                 OR (a.attendance_date=(NOW() AT TIME ZONE COALESCE(a.attendance_timezone,companies.timezone))::date-1 AND a.checked_out_at IS NULL \
                      AND COALESCE((a.shift_snapshot->>'crosses_midnight')::boolean, prior_shift.crosses_midnight, false) \
                      AND NOW() <= ((a.attendance_date + COALESCE((a.shift_snapshot->>'ends_at')::time, prior_shift.ends_at) + make_interval(mins => a.checkout_grace_minutes)) AT TIME ZONE COALESCE(a.attendance_timezone, companies.timezone))) \
              ) ORDER BY a.attendance_date DESC, a.session_index DESC LIMIT 1 \
@@ -1101,7 +1101,7 @@ async fn today_attendance_for(
     let correction_date = sqlx::query_scalar::<_, String>(
         "SELECT a.attendance_date::text FROM attendances a JOIN companies c ON c.id=a.company_id \
          WHERE a.company_id=$1 AND a.user_id=$2 AND a.checked_in_at IS NOT NULL AND a.checked_out_at IS NULL \
-           AND a.attendance_date < (NOW() AT TIME ZONE c.timezone)::date \
+           AND a.attendance_date < (NOW() AT TIME ZONE COALESCE(a.attendance_timezone,c.timezone))::date \
            AND NOT COALESCE((COALESCE((a.shift_snapshot->>'crosses_midnight')::boolean, false) \
                     AND NOW() <= ((a.attendance_date + (a.shift_snapshot->>'ends_at')::time + make_interval(mins => a.checkout_grace_minutes)) AT TIME ZONE COALESCE(a.attendance_timezone,c.timezone))), false) \
          ORDER BY a.attendance_date DESC, a.session_index DESC LIMIT 1",
@@ -1171,9 +1171,7 @@ async fn check_in(
     // must first complete the eligible overnight checkout or submit a reviewed
     // correction, keeping payroll hours and audit history trustworthy.
     let has_open_attendance: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM attendances a JOIN companies c ON c.id=a.company_id \
-         WHERE a.company_id=$1 AND a.user_id=$2 AND a.checked_in_at IS NOT NULL AND a.checked_out_at IS NULL \
-           AND a.attendance_date <= (NOW() AT TIME ZONE c.timezone)::date)",
+        "SELECT EXISTS(SELECT 1 FROM attendances a WHERE a.company_id=$1 AND a.user_id=$2 AND a.checked_in_at IS NOT NULL AND a.checked_out_at IS NULL)",
     )
     .bind(context.company_id)
     .bind(context.user_id)
@@ -1284,8 +1282,8 @@ async fn check_out(
         "SELECT a.id, a.attendance_date::text, a.check_in_policy_snapshot FROM attendances a \
              JOIN companies c ON c.id=a.company_id \
              WHERE a.company_id=$1 AND a.user_id=$2 AND a.checked_in_at IS NOT NULL AND a.checked_out_at IS NULL AND ( \
-                 a.attendance_date=(NOW() AT TIME ZONE c.timezone)::date \
-                 OR (a.attendance_date=(NOW() AT TIME ZONE c.timezone)::date-1 \
+                 a.attendance_date=(NOW() AT TIME ZONE COALESCE(a.attendance_timezone,c.timezone))::date \
+                 OR (a.attendance_date=(NOW() AT TIME ZONE COALESCE(a.attendance_timezone,c.timezone))::date-1 \
                      AND COALESCE((a.shift_snapshot->>'crosses_midnight')::boolean, false) \
                      AND NOW() <= ((a.attendance_date + (a.shift_snapshot->>'ends_at')::time + make_interval(mins => a.checkout_grace_minutes)) AT TIME ZONE COALESCE(a.attendance_timezone,c.timezone))) \
              ) ORDER BY a.attendance_date DESC, a.session_index DESC LIMIT 1 FOR UPDATE",

@@ -27,6 +27,7 @@ Workflow aplikasi pada matriks ini sudah mempunyai implementasi BE dan FE. Integ
 - Field nominal, durasi lembur, dan jam koreksi hanya diterima pada jenis pengajuan yang sesuai. Durasi lembur tidak boleh melebihi seluruh menit dalam rentang tanggal yang diajukan.
 - Koreksi memilih sesi presensi secara eksplisit bila ada beberapa sesi, mempertahankan zona waktunya, dan menolak interval yang bertabrakan dengan sesi lain. Persetujuan menolak bila sesi berubah sejak pengajuan; pengajuan lama tanpa snapshot memerlukan pengajuan ulang bila sesinya ambigu.
 - Jam masuk dan pulang koreksi harus membentuk interval valid dan jam pulang harus sudah lewat pada zona waktu yang disimpan; jam yang sama tidak dianggap sesi 24 jam.
+- Jam presensi pada ringkasan dan dashboard memakai zona waktu sesi ketika tersedia; sesi terbuka tetap terdeteksi ketika zona waktu perusahaan berubah.
 - WFH harus disetujui untuk tanggal perusahaan saat ini. GPS tetap disimpan, sedangkan mode kantor memakai QR aktif dan radius lokasi.
 - Kalender cuti menghitung hari kerja/libur dan menyimpan snapshot hari terpakai. Perubahan kalender tidak mengubah pemakaian pengajuan lama.
 - Pengajuan cuti atau WFH yang masih menunggu atau sudah disetujui tidak boleh bertabrakan tanggalnya untuk karyawan yang sama, termasuk antarjenis cuti. Pengajuan ditolak atau dibatalkan tidak mengunci tanggal.
