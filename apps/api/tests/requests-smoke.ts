@@ -367,7 +367,7 @@ try {
 	assert.equal(dashboardOwner.traffic.buckets.length, 24);
 	assert(dashboardOwner.traffic.buckets.reduce((n: number,b: {requests:number})=>n+b.requests,0)>0);
 	assert.equal(dashboardOwner.attendance_trend.at(-1).date, sql(`SELECT (now() AT TIME ZONE timezone)::date FROM companies WHERE id='${owner.company}'`));
-	assert.equal(dashboardOwner.attendance_trend.at(-1).present, Number(sql(`SELECT count(*) FROM attendances a JOIN companies c ON c.id=a.company_id WHERE a.company_id='${owner.company}' AND a.attendance_date=(now() AT TIME ZONE c.timezone)::date AND a.checked_in_at IS NOT NULL`)));
+	assert.equal(dashboardOwner.attendance_trend.at(-1).present, Number(sql(`SELECT count(DISTINCT a.user_id) FROM attendances a JOIN companies c ON c.id=a.company_id WHERE a.company_id='${owner.company}' AND a.attendance_date=(now() AT TIME ZONE c.timezone)::date AND a.checked_in_at IS NOT NULL`)));
 	const directorySummary=(await call('/v1/admin/employee-directory?status=active',owner.cookie)).body.summary;
 	assert.equal(directorySummary.total,Number(sql(`SELECT count(*) FROM company_memberships WHERE company_id='${owner.company}'`)));
 	assert.equal(directorySummary.active,Number(sql(`SELECT count(*) FROM company_memberships WHERE company_id='${owner.company}' AND employment_status='active'`)));

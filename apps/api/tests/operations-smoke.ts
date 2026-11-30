@@ -703,6 +703,10 @@ try {
 	const secondSession = (await call('/v1/attendance/check-in',worker.cookie,{mode:'wfh',qr_token:'',latitude:0,longitude:0})).body;
 	assert.equal(secondSession.session_index, 2);
 	assert(secondSession.check_in_time);
+	const overviewWithTwoSessions=(await call('/v1/admin/overview',admin.cookie)).body;
+	const uniquePresent=Number(sql(`SELECT count(DISTINCT user_id) FROM attendances WHERE company_id='${admin.company}' AND attendance_date='${today}' AND checked_in_at IS NOT NULL`));
+	assert.equal(overviewWithTwoSessions.today_present_count,uniquePresent);
+	assert.equal(overviewWithTwoSessions.attendance_trend.find((d:any)=>d.date===today).present,uniquePresent);
 	await call('/v1/attendance/check-out',worker.cookie,{mode:'wfh',qr_token:'',latitude:0,longitude:0});
 	todayPeriod=(await call('/v1/payrolls',admin.cookie)).body.periods.find((p:any)=>p.id===todayPayroll.period_id);
 	const raceHeaders=(cookie:string)=>({cookie,Origin:origin,'content-type':'application/json',...(process.env.API_INTERNAL_KEY?{'x-paspapan-service-key':process.env.API_INTERNAL_KEY}:{})});
