@@ -53,6 +53,20 @@ pub async fn record(
         return Err(ApiError::BadRequest("invalid payment details"));
     }
     let mut tx = state.pool.begin().await.map_err(database_error)?;
+    people::lock_company(&mut tx, context.company_id).await?;
+    let prior=sqlx::query_as::<_,(Uuid,Uuid,String,i64)>("SELECT request_id,actor_id,kind,amount_cents FROM request_payments WHERE company_id=$1 AND reference=$2")
+        .bind(context.company_id).bind(body.reference.trim()).fetch_optional(&mut *tx).await.map_err(database_error)?;
+    if let Some((request, actor, kind, amount)) = prior {
+        if request != id
+            || actor != context.user_id
+            || kind != body.kind
+            || amount != body.amount_cents
+        {
+            return Err(ApiError::Conflict("payment reference already recorded"));
+        }
+        tx.commit().await.map_err(database_error)?;
+        return Ok(StatusCode::CREATED);
+    }
     let (owner,kind,amount)=sqlx::query_as::<_,(Uuid,String,i64)>("SELECT user_id,kind,amount_cents FROM workforce_requests WHERE company_id=$1 AND id=$2 AND status='approved' AND kind IN ('cash_advance','reimbursement') FOR UPDATE")
         .bind(context.company_id).bind(id).fetch_optional(&mut *tx).await.map_err(database_error)?.ok_or(ApiError::Conflict("approved financial request not found"))?;
     if owner == context.user_id {

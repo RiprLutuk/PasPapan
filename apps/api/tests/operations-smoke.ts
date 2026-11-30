@@ -707,7 +707,11 @@ try {
 		await call(`/v1/requests/${financial.id}/payments`,worker.cookie,payment,403);
 		await call(`/v1/requests/${financial.id}/payments`,foreign.cookie,undefined,403);
 		await call(`/v1/requests/${financial.id}/payments`,admin.cookie,payment,201);
-		await call(`/v1/requests/${financial.id}/payments`,admin.cookie,payment,409);
+		await call(`/v1/requests/${financial.id}/payments`,admin.cookie,payment,201);
+		await call(`/v1/requests/${financial.id}/payments`,admin.cookie,{...payment,amount_cents:40000},409);
+		const repeated=await Promise.all(Array.from({length:2},()=>fetch(base+`/v1/requests/${financial.id}/payments`,{method:'POST',headers:{cookie:admin.cookie,'content-type':'application/json',Origin:origin,...(process.env.API_INTERNAL_KEY?{'x-paspapan-service-key':process.env.API_INTERNAL_KEY}:{})},body:JSON.stringify(payment)})));
+		assert.deepEqual(repeated.map(r=>r.status),[201,201]);
+		assert.equal(sql(`SELECT count(*) FROM request_payments WHERE company_id='${admin.company}' AND reference='${payment.reference}'`),'1');
 		await call(`/v1/requests/${financial.id}/payments`,admin.cookie,{...payment,amount_cents:50001,reference:`${kind}-overpaid`},409);
 		await call(`/v1/requests/${financial.id}/payments`,admin.cookie,{kind:'repayment',amount_cents:10000,reference:`${kind}-repayment`},kind==='cash_advance'?201:409);
 		assert.equal((await call(`/v1/requests/${financial.id}/payments`,worker.cookie)).body.length,kind==='cash_advance'?2:1);
