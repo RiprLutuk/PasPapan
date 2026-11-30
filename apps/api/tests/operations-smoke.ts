@@ -128,12 +128,17 @@ try {
 	assert.equal(sql(`SELECT count(*) FROM commercial_payments WHERE document_id='${invoice.id}'`),'0');
 	await call('/v1/admin/commercial/ledger-mapping',admin.cookie,{cash_account_id:cashAccount.id,receivable_account_id:secondReceivable.id,revenue_account_id:incomeAccount.id});
 	await call(`/v1/admin/commercial/documents/${invoice.id}/payments`,admin.cookie,{amount_cents:1001},400);
-	await call(`/v1/admin/commercial/documents/${invoice.id}/payments`,admin.cookie,{amount_cents:400,reference:'first'});
+	const commercialKey=crypto.randomUUID(),firstPayment={amount_cents:400,reference:'first',idempotency_key:commercialKey};
+	const firstPaymentResult=(await call(`/v1/admin/commercial/documents/${invoice.id}/payments`,admin.cookie,firstPayment)).body;
+	const repeatedPayment=(await call(`/v1/admin/commercial/documents/${invoice.id}/payments`,admin.cookie,firstPayment)).body;
+	assert.equal(repeatedPayment.id,firstPaymentResult.id);assert.equal(repeatedPayment.duplicate,true);
+	await call(`/v1/admin/commercial/documents/${invoice.id}/payments`,admin.cookie,{...firstPayment,amount_cents:401},409);
 	assert.equal(sql(`SELECT a.code FROM commercial_payments p JOIN accounting_journal_lines l ON l.journal_id=p.journal_id AND l.credit_cents>0 JOIN accounting_accounts a ON a.id=l.account_id WHERE p.document_id='${invoice.id}'`),'1101');
 	const paymentJournalDate=sql(`SELECT j.entry_date::text FROM commercial_payments p JOIN accounting_journals j ON j.id=p.journal_id WHERE p.document_id='${invoice.id}'`);
 	assert.equal(paymentJournalDate,sql(`SELECT (now() AT TIME ZONE timezone)::date::text FROM companies WHERE id='${admin.company}'`));
 	await call(`/v1/admin/commercial/documents/${invoice.id}/payments`,admin.cookie,{amount_cents:601},400);
 	await call(`/v1/admin/commercial/documents/${invoice.id}/payments`,admin.cookie,{amount_cents:600,reference:'final'});
+	assert.equal((await call(`/v1/admin/commercial/documents/${invoice.id}/payments`,admin.cookie,firstPayment)).body.id,firstPaymentResult.id);
 	await call(`/v1/admin/commercial/documents/${invoice.id}/payments`,admin.cookie,{amount_cents:1},400);
 	assert.equal(sql(`SELECT sum(amount_cents)::text FROM commercial_payments WHERE document_id='${invoice.id}'`),'1000');
 	await call('/v1/admin/commercial/ledger-mapping',admin.cookie,{});
@@ -143,6 +148,11 @@ try {
 	const unpostedPayment=(await call(`/v1/admin/commercial/documents/${unpostedInvoice.id}/payments`,admin.cookie,{amount_cents:100})).body;
 	assert.equal(unpostedPayment.journal_posted,false);
 	assert.equal(sql(`SELECT journal_id IS NULL FROM commercial_payments WHERE document_id='${unpostedInvoice.id}'`),'t');
+	const concurrentPayment={amount_cents:100,reference:'retry race',idempotency_key:crypto.randomUUID()};
+	const commercialRace=await Promise.all(Array.from({length:2},()=>fetch(base+`/v1/admin/commercial/documents/${unpostedInvoice.id}/payments`,{method:'POST',headers:{cookie:admin.cookie,'content-type':'application/json',Origin:origin,...(process.env.API_INTERNAL_KEY?{'x-paspapan-service-key':process.env.API_INTERNAL_KEY}:{})},body:JSON.stringify(concurrentPayment)})));
+	assert.deepEqual(commercialRace.map(r=>r.status),[200,200]);
+	const racePayments=await Promise.all(commercialRace.map(r=>r.json()));assert.equal(racePayments[0].id,racePayments[1].id);
+	assert.equal(sql(`SELECT count(*) FROM commercial_payments WHERE document_id='${unpostedInvoice.id}' AND idempotency_key='${concurrentPayment.idempotency_key}'`),'1');
 	const quote=(await call('/v1/admin/commercial',admin.cookie,{kind:'quote',issue_date:'2020-01-15',counterparty_id:null,due_date:null,notes:'',lines:[{description:'fixture',quantity:1,unit_price_cents:100}]})).body;
 	await call(`/v1/admin/commercial/documents/${quote.id}/payments`,admin.cookie,{amount_cents:1},400);
 

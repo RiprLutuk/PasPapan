@@ -39,6 +39,7 @@ pub struct Payment {
     method: String,
     #[serde(default)]
     reference: String,
+    idempotency_key: Option<Uuid>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -299,6 +300,26 @@ pub async fn payment(
     }
     let mut tx = s.pool.begin().await.map_err(database_error)?;
     people::lock_company(&mut tx, c.company_id).await?;
+    if let Some(key) = b.idempotency_key {
+        let prior = sqlx::query_as::<_,(Uuid,Uuid,i64,String,String,Option<Uuid>,Option<Uuid>)>("SELECT id,document_id,amount_cents,method,reference,created_by,journal_id FROM commercial_payments WHERE company_id=$1 AND idempotency_key=$2")
+            .bind(c.company_id).bind(key).fetch_optional(&mut *tx).await.map_err(database_error)?;
+        if let Some((payment, document, amount, method, reference, actor, journal)) = prior {
+            if document != id
+                || amount != b.amount_cents
+                || method != b.method.trim()
+                || reference != b.reference.trim()
+                || actor != Some(c.user_id)
+            {
+                return Err(ApiError::Conflict(
+                    "payment key already used for a different request",
+                ));
+            }
+            tx.commit().await.map_err(database_error)?;
+            return Ok(Json(
+                json!({"ok":true,"id":payment,"journal_posted":journal.is_some(),"duplicate":true}),
+            ));
+        }
+    }
     let document=sqlx::query_as::<_,(String,String,i64,Option<Uuid>)>("SELECT kind,issue_date::text,total_cents,journal_id FROM commercial_documents WHERE id=$1 AND company_id=$2 AND status='issued' FOR UPDATE").bind(id).bind(c.company_id).fetch_optional(&mut *tx).await.map_err(database_error)?.ok_or(ApiError::BadRequest("unpaid document not found"))?;
     if !matches!(document.0.as_str(), "invoice" | "vendor_bill") {
         return Err(ApiError::BadRequest(
@@ -331,7 +352,7 @@ pub async fn payment(
         ));
     }
     let payment_id = Uuid::now_v7();
-    sqlx::query("INSERT INTO commercial_payments(id,company_id,document_id,amount_cents,method,reference,created_by) VALUES($1,$2,$3,$4,$5,$6,$7)").bind(payment_id).bind(c.company_id).bind(id).bind(b.amount_cents).bind(b.method.trim()).bind(b.reference.trim()).bind(c.user_id).execute(&mut *tx).await.map_err(database_error)?;
+    sqlx::query("INSERT INTO commercial_payments(id,company_id,document_id,amount_cents,method,reference,created_by,idempotency_key) VALUES($1,$2,$3,$4,$5,$6,$7,$8)").bind(payment_id).bind(c.company_id).bind(id).bind(b.amount_cents).bind(b.method.trim()).bind(b.reference.trim()).bind(c.user_id).bind(b.idempotency_key).execute(&mut *tx).await.map_err(database_error)?;
     let journal = if let Some(original) = document.3 {
         let source_type = if document.0 == "invoice" {
             "commercial_invoice"
@@ -383,8 +404,18 @@ pub async fn payment(
             .map_err(database_error)?;
     }
     sqlx::query("UPDATE commercial_documents SET status=CASE WHEN COALESCE((SELECT sum(amount_cents) FROM commercial_payments WHERE document_id=$1),0)>=total_cents THEN 'paid' ELSE status END WHERE id=$1").bind(id).execute(&mut *tx).await.map_err(database_error)?;
+    people::audit(
+        &mut tx,
+        &c,
+        payment_id,
+        "commercial.payment_recorded",
+        json!({"document_id":id,"amount_cents":b.amount_cents,"journal_id":journal}),
+    )
+    .await?;
     tx.commit().await.map_err(database_error)?;
-    Ok(Json(json!({"ok":true,"journal_posted":journal.is_some()})))
+    Ok(Json(
+        json!({"ok":true,"id":payment_id,"journal_posted":journal.is_some(),"duplicate":false}),
+    ))
 }
 pub async fn approve(
     State(s): State<AppState>,

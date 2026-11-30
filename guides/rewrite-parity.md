@@ -130,6 +130,10 @@ tagihan yang sudah berjurnal menggunakan akun piutang/utang dari jurnal asal mes
 mapping berubah. Jika akun kas aktif belum tersedia, pembayaran tersebut ditolak. Dokumen
 yang diterbitkan tanpa jurnal tidak otomatis dibuatkan jurnal pembayaran ketika mapping
 diaktifkan belakangan; perlu proses akuntansi terpisah untuk dokumen tersebut.
+API pembayaran menerima `idempotency_key` UUID opsional: retry dengan isi dan pengguna yang
+sama mengembalikan transaksi awal, sedangkan penggunaan ulang untuk isi berbeda ditolak.
+Klien harus menyimpan dan memakai kembali kunci tersebut saat respons belum diketahui;
+permintaan lama tanpa kunci tidak memperoleh perlindungan retry otomatis.
 
 Saldo laporan dan rekonsiliasi juga menyediakan nilai sen sebagai string `*_exact` agar
 browser dapat menampilkan nominal besar tanpa pembulatan integer JavaScript. Field numerik
