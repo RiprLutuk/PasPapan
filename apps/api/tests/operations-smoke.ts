@@ -132,6 +132,11 @@ try {
 	const firstPaymentResult=(await call(`/v1/admin/commercial/documents/${invoice.id}/payments`,admin.cookie,firstPayment)).body;
 	const repeatedPayment=(await call(`/v1/admin/commercial/documents/${invoice.id}/payments`,admin.cookie,firstPayment)).body;
 	assert.equal(repeatedPayment.id,firstPaymentResult.id);assert.equal(repeatedPayment.duplicate,true);
+	const listedInvoice=(await call('/v1/admin/commercial',admin.cookie)).body.documents.find((d:any)=>d.id===invoice.id);
+	assert.equal(listedInvoice.total_cents_exact,'1000');assert.equal(listedInvoice.paid_cents_exact,'400');
+	assert.equal(listedInvoice.payments.length,1);assert.equal(listedInvoice.payments[0].amount_cents_exact,'400');
+	assert.equal(listedInvoice.payments[0].journal_posted,true);
+	assert(!(await call('/v1/admin/commercial',foreign.cookie)).body.documents.some((d:any)=>d.id===invoice.id));
 	await call(`/v1/admin/commercial/documents/${invoice.id}/payments`,admin.cookie,{...firstPayment,amount_cents:401},409);
 	assert.equal(sql(`SELECT a.code FROM commercial_payments p JOIN accounting_journal_lines l ON l.journal_id=p.journal_id AND l.credit_cents>0 JOIN accounting_accounts a ON a.id=l.account_id WHERE p.document_id='${invoice.id}'`),'1101');
 	const paymentJournalDate=sql(`SELECT j.entry_date::text FROM commercial_payments p JOIN accounting_journals j ON j.id=p.journal_id WHERE p.document_id='${invoice.id}'`);

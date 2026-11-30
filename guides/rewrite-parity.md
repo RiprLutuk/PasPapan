@@ -134,6 +134,9 @@ API pembayaran menerima `idempotency_key` UUID opsional: retry dengan isi dan pe
 sama mengembalikan transaksi awal, sedangkan penggunaan ulang untuk isi berbeda ditolak.
 Klien harus menyimpan dan memakai kembali kunci tersebut saat respons belum diketahui;
 permintaan lama tanpa kunci tidak memperoleh perlindungan retry otomatis.
+Halaman komersial menampilkan nominal terbayar, sisa, serta 50 pembayaran terbaru dan
+status jurnalnya. Permintaan pembayaran yang belum terkonfirmasi disimpan di tab browser,
+terikat pada akun dan perusahaan, agar dapat dikirim ulang dengan kunci yang sama.
 
 Saldo laporan dan rekonsiliasi juga menyediakan nilai sen sebagai string `*_exact` agar
 browser dapat menampilkan nominal besar tanpa pembulatan integer JavaScript. Field numerik
