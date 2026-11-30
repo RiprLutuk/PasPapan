@@ -28,6 +28,7 @@ pub async fn prepare(
             || !ends.is_ascii()
             || !time_valid(starts)
             || !time_valid(ends)
+            || starts == ends
         {
             return Err(ApiError::BadRequest(
                 "correction requires a single work date and valid HH:MM times",
@@ -95,6 +96,14 @@ pub async fn prepare(
                 .fetch_one(&mut **tx)
                 .await
                 .map_err(database_error)?;
+        let valid_range: bool = sqlx::query_scalar("SELECT (($1::date+$2::time) AT TIME ZONE $4) < (($1::date+$3::time+CASE WHEN $5 THEN interval '1 day' ELSE interval '0 day' END) AT TIME ZONE $4) AND (($1::date+$3::time+CASE WHEN $5 THEN interval '1 day' ELSE interval '0 day' END) AT TIME ZONE $4)<=now()")
+            .bind(&request.starts_on).bind(starts).bind(ends).bind(&correction_timezone).bind(ends<starts)
+            .fetch_one(&mut **tx).await.map_err(database_error)?;
+        if !valid_range {
+            return Err(ApiError::BadRequest(
+                "corrected attendance must end in the past and have a valid duration",
+            ));
+        }
         details = json!({"corrected_check_in":starts,"corrected_check_out":ends,"crosses_midnight":ends <= starts,"attendance_snapshot":snapshot,"attendance_original":original,"correction_timezone":correction_timezone});
     }
     if request.kind != "attendance_correction" && request.attendance_session_id.is_some() {

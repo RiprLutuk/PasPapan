@@ -647,6 +647,9 @@ try {
 	assert.equal(sql(`SELECT session_index||':'||to_char(checked_in_at AT TIME ZONE attendance_timezone,'HH24:MI') FROM attendances WHERE id='${overnightId}'`),'2:02:00');
 	assert.equal(sql(`SELECT to_char(checked_in_at AT TIME ZONE 'Asia/Jakarta','HH24:MI')||'/'||to_char(checked_out_at AT TIME ZONE 'Asia/Jakarta','HH24:MI') FROM attendances WHERE company_id='${admin.company}' AND user_id='${employee.id}' AND attendance_date='2026-02-05'`),'08:15/17:10');
 	await call('/v1/requests',worker.cookie,{kind:'attendance_correction',starts_on:'2026-02-05',ends_on:'2026-02-05',reason:'Bad correction',corrected_check_in:'25:00',corrected_check_out:'08:00'},400);
+	await call('/v1/requests',worker.cookie,{kind:'attendance_correction',starts_on:'2026-02-05',ends_on:'2026-02-05',reason:'Equal times',corrected_check_in:'08:00',corrected_check_out:'08:00'},400);
+	const correctionToday=sql(`SELECT (now() AT TIME ZONE timezone)::date FROM companies WHERE id='${admin.company}'`);
+	await call('/v1/requests',worker.cookie,{kind:'attendance_correction',starts_on:correctionToday,ends_on:correctionToday,reason:'Future overnight checkout',corrected_check_in:'23:58',corrected_check_out:'23:57'},400);
 	const colleagueEmail=`${crypto.randomUUID()}@example.test`;
 	const colleague=(await call('/v1/admin/employees',admin.cookie,{full_name:'Swap colleague',email:colleagueEmail,password:'operations-test-password-123',employee_code:'SWAP-EMP',manager_user_id:admin.id},201)).body;userIds.push(colleague.id);
 	const colleagueSession=await call('/v1/auth/login','',{email:colleagueEmail,password:'operations-test-password-123'});
