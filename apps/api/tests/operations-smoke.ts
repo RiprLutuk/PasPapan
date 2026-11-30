@@ -64,6 +64,10 @@ try {
 	const workerReport=await fetch(base+'/v1/reports/attendance.csv',{headers:reportHeaders(worker.cookie)});assert.equal(workerReport.status,403);
 
 	// Accounting summaries must include posted lines only, and reconciliations must be tenant-scoped.
+	const emptyFinance=(await call('/v1/admin/accounting/financial-report',foreign.cookie)).body;
+	assert.deepEqual(emptyFinance.balances,[]);
+	assert.deepEqual(emptyFinance.totals,{});
+	assert.deepEqual(emptyFinance.totals_exact,{});
 	const cashAccount=(await call('/v1/admin/accounting/accounts',admin.cookie,{code:'1001',name:'Cash',account_type:'asset',normal_balance:'debit'})).body;
 	const incomeAccount=(await call('/v1/admin/accounting/accounts',admin.cookie,{code:'4001',name:'Sales',account_type:'income',normal_balance:'credit'})).body;
 	const foreignAccount=(await call('/v1/admin/accounting/accounts',foreign.cookie,{code:'X100',name:'Foreign',account_type:'asset',normal_balance:'debit'})).body;
