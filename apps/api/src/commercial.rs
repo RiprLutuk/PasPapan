@@ -125,28 +125,30 @@ pub async fn save_mapping(
     Json(b): Json<LedgerMapping>,
 ) -> Result<Json<Value>, ApiError> {
     let c = ctx(&s, &h, true).await?;
-    let ids = [
-        b.cash_account_id,
-        b.receivable_account_id,
-        b.payable_account_id,
-        b.revenue_account_id,
-        b.expense_account_id,
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>();
-    let count = sqlx::query_scalar::<_, i64>(
-        "SELECT count(*) FROM accounting_accounts WHERE company_id=$1 AND id=ANY($2) AND is_active",
-    )
-    .bind(c.company_id)
-    .bind(&ids)
-    .fetch_one(&s.pool)
-    .await
-    .map_err(database_error)?;
-    if count != ids.len() as i64 {
-        return Err(ApiError::BadRequest("mapping account not found"));
+    require_capability(&c, access::ACCOUNTING_MANAGE)?;
+    let mut tx = s.pool.begin().await.map_err(database_error)?;
+    people::lock_company(&mut tx, c.company_id).await?;
+    let mut ids = std::collections::HashSet::new();
+    for (account, kind) in [
+        (b.cash_account_id, "asset"),
+        (b.receivable_account_id, "asset"),
+        (b.payable_account_id, "liability"),
+        (b.revenue_account_id, "income"),
+        (b.expense_account_id, "expense"),
+    ] {
+        if let Some(id) = account {
+            let valid: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounting_accounts WHERE company_id=$1 AND id=$2 AND account_type=$3 AND is_active)")
+                .bind(c.company_id).bind(id).bind(kind).fetch_one(&mut *tx).await.map_err(database_error)?;
+            if !valid || !ids.insert(id) {
+                return Err(ApiError::BadRequest(
+                    "mapping account missing, duplicated, or incorrect type",
+                ));
+            }
+        }
     }
-    sqlx::query("INSERT INTO commercial_ledger_mappings(company_id,cash_account_id,receivable_account_id,payable_account_id,revenue_account_id,expense_account_id,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(company_id) DO UPDATE SET cash_account_id=EXCLUDED.cash_account_id,receivable_account_id=EXCLUDED.receivable_account_id,payable_account_id=EXCLUDED.payable_account_id,revenue_account_id=EXCLUDED.revenue_account_id,expense_account_id=EXCLUDED.expense_account_id,updated_by=EXCLUDED.updated_by,updated_at=NOW()").bind(c.company_id).bind(b.cash_account_id).bind(b.receivable_account_id).bind(b.payable_account_id).bind(b.revenue_account_id).bind(b.expense_account_id).bind(c.user_id).execute(&s.pool).await.map_err(database_error)?;
+    sqlx::query("INSERT INTO commercial_ledger_mappings(company_id,cash_account_id,receivable_account_id,payable_account_id,revenue_account_id,expense_account_id,updated_by) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(company_id) DO UPDATE SET cash_account_id=EXCLUDED.cash_account_id,receivable_account_id=EXCLUDED.receivable_account_id,payable_account_id=EXCLUDED.payable_account_id,revenue_account_id=EXCLUDED.revenue_account_id,expense_account_id=EXCLUDED.expense_account_id,updated_by=EXCLUDED.updated_by,updated_at=NOW()").bind(c.company_id).bind(b.cash_account_id).bind(b.receivable_account_id).bind(b.payable_account_id).bind(b.revenue_account_id).bind(b.expense_account_id).bind(c.user_id).execute(&mut *tx).await.map_err(database_error)?;
+    people::audit(&mut tx,&c,c.company_id,"commercial.ledger_mapping_changed",json!({"cash":b.cash_account_id,"receivable":b.receivable_account_id,"payable":b.payable_account_id,"revenue":b.revenue_account_id,"expense":b.expense_account_id})).await?;
+    tx.commit().await.map_err(database_error)?;
     Ok(Json(json!({"ok":true})))
 }
 pub async fn customer(
@@ -297,7 +299,7 @@ pub async fn payment(
     }
     let mut tx = s.pool.begin().await.map_err(database_error)?;
     people::lock_company(&mut tx, c.company_id).await?;
-    let document=sqlx::query_as::<_,(String,String,i64)>("SELECT kind,issue_date::text,total_cents FROM commercial_documents WHERE id=$1 AND company_id=$2 AND status='issued' FOR UPDATE").bind(id).bind(c.company_id).fetch_optional(&mut *tx).await.map_err(database_error)?.ok_or(ApiError::BadRequest("unpaid document not found"))?;
+    let document=sqlx::query_as::<_,(String,String,i64,Option<Uuid>)>("SELECT kind,issue_date::text,total_cents,journal_id FROM commercial_documents WHERE id=$1 AND company_id=$2 AND status='issued' FOR UPDATE").bind(id).bind(c.company_id).fetch_optional(&mut *tx).await.map_err(database_error)?.ok_or(ApiError::BadRequest("unpaid document not found"))?;
     if !matches!(document.0.as_str(), "invoice" | "vendor_bill") {
         return Err(ApiError::BadRequest(
             "only invoices and vendor bills can be paid",
@@ -330,41 +332,47 @@ pub async fn payment(
     }
     let payment_id = Uuid::now_v7();
     sqlx::query("INSERT INTO commercial_payments(id,company_id,document_id,amount_cents,method,reference,created_by) VALUES($1,$2,$3,$4,$5,$6,$7)").bind(payment_id).bind(c.company_id).bind(id).bind(b.amount_cents).bind(b.method.trim()).bind(b.reference.trim()).bind(c.user_id).execute(&mut *tx).await.map_err(database_error)?;
-    let mapping=sqlx::query_as::<_,(Option<Uuid>,Option<Uuid>,Option<Uuid>)>("SELECT cash_account_id,receivable_account_id,payable_account_id FROM commercial_ledger_mappings WHERE company_id=$1").bind(c.company_id).fetch_optional(&mut *tx).await.map_err(database_error)?;
-    let journal = match (document.0.as_str(), mapping) {
-        ("invoice", Some((Some(cash), Some(ar), _))) => Some(
+    let journal = if let Some(original) = document.3 {
+        let source_type = if document.0 == "invoice" {
+            "commercial_invoice"
+        } else {
+            "commercial_vendor_bill"
+        };
+        let control: Vec<Uuid> = sqlx::query_scalar("SELECT l.account_id FROM accounting_journals j JOIN accounting_journal_lines l ON l.journal_id=j.id JOIN accounting_accounts a ON a.id=l.account_id AND a.company_id=j.company_id WHERE j.id=$1 AND j.company_id=$2 AND j.source_type=$3 AND j.source_id=$4 AND j.status='posted' AND (($3='commercial_invoice' AND l.debit_cents>0 AND a.account_type='asset') OR ($3='commercial_vendor_bill' AND l.credit_cents>0 AND a.account_type='liability'))")
+            .bind(original).bind(c.company_id).bind(source_type).bind(id).fetch_all(&mut *tx).await.map_err(database_error)?;
+        if control.len() != 1 {
+            return Err(ApiError::Conflict(
+                "original commercial journal is missing or invalid",
+            ));
+        }
+        let cash=sqlx::query_scalar::<_,Uuid>("SELECT a.id FROM commercial_ledger_mappings m JOIN accounting_accounts a ON a.id=m.cash_account_id AND a.company_id=m.company_id WHERE m.company_id=$1 AND a.is_active AND a.account_type='asset'")
+            .bind(c.company_id).fetch_optional(&mut *tx).await.map_err(database_error)?.ok_or(ApiError::Conflict("active cash account is required for payment"))?;
+        if cash == control[0] {
+            return Err(ApiError::Conflict("cash and control accounts must differ"));
+        }
+        let (debit, credit) = if document.0 == "invoice" {
+            (cash, control[0])
+        } else {
+            (control[0], cash)
+        };
+        Some(
             post_journal(
                 &mut tx,
                 c.company_id,
                 c.user_id,
                 &payment_date,
                 b.reference.trim(),
-                "Invoice payment",
+                "Commercial payment",
                 "commercial_payment",
                 payment_id,
-                cash,
-                ar,
+                debit,
+                credit,
                 b.amount_cents,
             )
             .await?,
-        ),
-        ("vendor_bill", Some((Some(cash), _, Some(ap)))) => Some(
-            post_journal(
-                &mut tx,
-                c.company_id,
-                c.user_id,
-                &payment_date,
-                b.reference.trim(),
-                "Vendor payment",
-                "commercial_payment",
-                payment_id,
-                ap,
-                cash,
-                b.amount_cents,
-            )
-            .await?,
-        ),
-        _ => None,
+        )
+    } else {
+        None
     };
     if let Some(journal_id) = journal {
         sqlx::query("UPDATE commercial_payments SET journal_id=$1 WHERE id=$2")

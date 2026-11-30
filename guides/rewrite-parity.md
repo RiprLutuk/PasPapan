@@ -124,6 +124,13 @@ tidak boleh saling tumpang tindih; penutupan periode diserialkan dengan pembuata
 dokumen komersial. Pembayaran komersial tidak boleh melebihi sisa invoice/tagihan dan jurnal
 pembayaran memakai tanggal pembayaran, bukan tanggal invoice.
 
+Mapping jurnal komersial hanya dapat diubah pengguna yang juga memiliki izin kelola
+akuntansi; tipe akun dan tenant diperiksa serta perubahan diaudit. Pembayaran invoice atau
+tagihan yang sudah berjurnal menggunakan akun piutang/utang dari jurnal asal meskipun
+mapping berubah. Jika akun kas aktif belum tersedia, pembayaran tersebut ditolak. Dokumen
+yang diterbitkan tanpa jurnal tidak otomatis dibuatkan jurnal pembayaran ketika mapping
+diaktifkan belakangan; perlu proses akuntansi terpisah untuk dokumen tersebut.
+
 Saldo laporan dan rekonsiliasi juga menyediakan nilai sen sebagai string `*_exact` agar
 browser dapat menampilkan nominal besar tanpa pembulatan integer JavaScript. Field numerik
 lama tetap tersedia untuk klien yang sudah ada.
