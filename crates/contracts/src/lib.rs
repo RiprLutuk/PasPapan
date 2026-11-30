@@ -180,6 +180,7 @@ pub struct WorkforceRequestResponse {
     pub ends_on: String,
     pub minutes: Option<i64>,
     pub amount_cents: Option<i64>,
+    pub amount_cents_exact: Option<String>,
     pub target_user_id: Option<String>,
     pub target_user_name: Option<String>,
     pub attachment_file_id: Option<String>,

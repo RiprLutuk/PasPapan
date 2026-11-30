@@ -701,8 +701,12 @@ try {
 	await call('/v1/attendance/check-in',foreign.cookie,{mode:'wfh',qr_token:'',latitude:0,longitude:0},403);
 	for(const kind of ['reimbursement','cash_advance']){
 		const financial=(await call('/v1/requests',worker.cookie,{kind,starts_on:today,ends_on:today,reason:'Finance ledger fixture',amount_cents:100000})).body;
+		assert.equal(financial.amount_cents_exact,'100000');
+		assert.equal((await call('/v1/requests',worker.cookie)).body.find((entry:any)=>entry.id===financial.id).amount_cents_exact,'100000');
+		assert.equal((await call('/v1/approvals',admin.cookie)).body.find((entry:any)=>entry.id===financial.id).amount_cents_exact,'100000');
 		await call(`/v1/requests/${financial.id}/payments`,admin.cookie,{kind:'disbursement',amount_cents:50000,reference:`${kind}-pending`},409);
 		for(const stage of ['manager','admin'])await call(`/v1/requests/${financial.id}/${stage}-decision`,admin.cookie,{decision:'approved'},204);
+		assert.equal((await call('/v1/admin/request-payments',admin.cookie)).body.find((entry:any)=>entry.id===financial.id).amount_cents_exact,'100000');
 		const payment={kind:'disbursement',amount_cents:50000,reference:`${kind}-payment`};
 		await call(`/v1/requests/${financial.id}/payments`,worker.cookie,payment,403);
 		await call(`/v1/requests/${financial.id}/payments`,foreign.cookie,undefined,403);

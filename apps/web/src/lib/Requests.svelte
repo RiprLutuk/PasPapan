@@ -3,6 +3,7 @@
 	import { page } from '$app/state';
 	import { onMount } from 'svelte';
 	import { request, uploadFile, type StoredFile } from './api';
+	import { rupiahToCents, formatCents } from './cents.mjs';
 	import { workSession } from './session';
 	import Icon from './Icon.svelte';
 	import SelectFrame from './ui/SelectFrame.svelte';
@@ -23,6 +24,7 @@
 		ends_on: string;
 		minutes?: number | null;
 		amount_cents?: number | null;
+		amount_cents_exact?: string | null;
 		target_user_id?: string | null;
 		target_user_name?: string | null;
 		attachment_file_id?: string | null;
@@ -73,7 +75,7 @@
 	});
 	let loading = $state(true), busy = $state(false), error = $state(''), notice = $state('');
 	let kind = $state(page.url.searchParams.get('kind') ?? 'leave'), starts_on = $state(page.url.searchParams.get('date') ?? ''), ends_on = $state(page.url.searchParams.get('date') ?? ''), reason = $state(''), minutes = $state<number | undefined>();
-	let amount = $state<number | undefined>(), targetUserId = $state('');
+	let amount = $state(''), targetUserId = $state('');
 	let attachment = $state<StoredFile | null>(null);
 	let uploading = $state(false);
 	let notes = $state<Record<string, string>>({});
@@ -151,6 +153,9 @@
 		if(kind==='attendance_correction'&&(sessionsLoading||sessionError||attendanceSessions.length>1&&!attendanceSessionId)){error='Pilih sesi presensi yang akan dikoreksi.';return;}
 		busy = true; error = ''; notice = '';
 		try {
+			const financial=['reimbursement','cash_advance'].includes(kind);
+			const amountCents=financial?rupiahToCents(amount):null;
+			if(financial&&(amountCents===null||amountCents<=0))throw new Error('Nominal pengajuan tidak valid.');
 			await request('/v1/requests', {
 				method: 'POST',
 				body: JSON.stringify({
@@ -158,7 +163,7 @@
 					starts_on,
 					ends_on,
 					minutes: kind === 'overtime' ? (minutes ?? null) : null,
-					amount_cents: ['reimbursement', 'cash_advance'].includes(kind) && amount ? Math.round(amount * 100) : null,
+					amount_cents: amountCents,
 					target_user_id: kind === 'shift_swap' ? targetUserId || null : null,
 					attachment_file_id: attachment?.id ?? null,
 					leave_type_id: kind === 'leave' ? leaveTypeId || null : null,
@@ -170,7 +175,7 @@
 			});
 			reason = '';
 			minutes = undefined;
-			amount = undefined;
+			amount = '';
 			targetUserId = '';
 			attachment = null;
 			showForm = false;
@@ -217,10 +222,6 @@
 		link.download = `${approvals ? 'persetujuan' : 'pengajuan'}.csv`;
 		link.click();
 		URL.revokeObjectURL(url);
-	}
-
-	function formatMoney(cents: number) {
-		return new Intl.NumberFormat(localeTag(), { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(cents / 100);
 	}
 
 	onMount(load);
@@ -294,7 +295,7 @@
 				<label>{t('Jenis')}
 					<select bind:value={kind} onchange={() => {
 						if (kind !== 'overtime') minutes = undefined;
-						if (!['reimbursement', 'cash_advance'].includes(kind)) amount = undefined;
+						if (!['reimbursement', 'cash_advance'].includes(kind)) amount = '';
 						if (kind !== 'shift_swap') targetUserId = '';
 					}}>
 						{#each Object.entries(kinds) as [value, label]}
@@ -315,7 +316,7 @@
 					<label>{t('Durasi (menit)')}<input type="number" min="1" step="1" bind:value={minutes} required /></label>
 				{/if}
 				{#if kind === 'reimbursement' || kind === 'cash_advance'}
-					<label>{t('Nominal (Rp)')}<input type="number" min="1" step="1" bind:value={amount} required /></label>
+					<label>{t('Nominal (Rp)')}<input type="text" inputmode="decimal" bind:value={amount} required /></label>
 				{/if}
 				{#if kind === 'shift_swap'}
 					<label>{t('Rekan tukar shift')}
@@ -393,7 +394,7 @@
 					<p class="date">
 						{entry.starts_on} — {entry.ends_on}
 						{#if entry.minutes} · {t('Durasi')} {formatMinutes(entry.minutes)}{/if}
-						{#if entry.amount_cents} · {formatMoney(entry.amount_cents)}{/if}
+						{#if entry.amount_cents_exact} · {formatCents(entry.amount_cents_exact)}{/if}
 						{#if entry.target_user_name} · {t('Dengan')} {entry.target_user_name}{/if}
 					</p>
 					<p class="reason">{entry.reason}</p>

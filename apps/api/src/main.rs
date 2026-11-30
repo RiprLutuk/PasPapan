@@ -1862,6 +1862,7 @@ async fn create_request(
         ends_on: request.ends_on,
         minutes: request.minutes,
         amount_cents: request.amount_cents,
+        amount_cents_exact: request.amount_cents.map(|amount| amount.to_string()),
         target_user_id: target_user_id.map(|id| id.to_string()),
         target_user_name: None,
         attachment_file_id: attachment_file_id.map(|id| id.to_string()),
@@ -2079,7 +2080,7 @@ async fn list_approvals(
         rows.into_iter()
             .map(|r| serde_json::json!({
                 "id":r.0, "kind":r.1, "starts_on":r.2, "ends_on":r.3, "minutes":r.4,
-                "amount_cents":r.5, "target_user_id":r.6, "target_user_name":r.7,
+                "amount_cents":r.5, "amount_cents_exact":r.5.map(|amount|amount.to_string()), "target_user_id":r.6, "target_user_name":r.7,
                 "attachment_file_id":r.8, "attachment_file_name":r.9,
                 "attachment_download_url":r.8.map(|id| format!("/v1/files/{id}/download")),
                 "reason":r.10, "status":r.11, "full_name":r.12,
@@ -2547,6 +2548,7 @@ fn request_response(row: WorkforceRequestRow) -> WorkforceRequestResponse {
         ends_on: row.3,
         minutes: row.4,
         amount_cents: row.5,
+        amount_cents_exact: row.5.map(|amount| amount.to_string()),
         target_user_id: row.6.map(|id| id.to_string()),
         target_user_name: row.7,
         attachment_file_id: row.8.map(|id| id.to_string()),

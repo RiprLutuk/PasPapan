@@ -16,7 +16,7 @@ pub async fn approved(
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let context = authenticated_context(&state.pool, &headers).await?;
     require_capability(&context, access::PAYROLL_MANAGE)?;
-    let rows=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('id',q.id,'user_id',q.user_id,'full_name',u.full_name,'kind',q.kind,'amount_cents',q.amount_cents,'reason',q.reason) FROM workforce_requests q JOIN users u ON u.id=q.user_id WHERE q.company_id=$1 AND q.status='approved' AND q.kind IN ('cash_advance','reimbursement') ORDER BY q.created_at DESC LIMIT 200").bind(context.company_id).fetch_all(&state.pool).await.map_err(database_error)?;
+    let rows=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('id',q.id,'user_id',q.user_id,'full_name',u.full_name,'kind',q.kind,'amount_cents',q.amount_cents,'amount_cents_exact',q.amount_cents::text,'reason',q.reason) FROM workforce_requests q JOIN users u ON u.id=q.user_id WHERE q.company_id=$1 AND q.status='approved' AND q.kind IN ('cash_advance','reimbursement') ORDER BY q.created_at DESC LIMIT 200").bind(context.company_id).fetch_all(&state.pool).await.map_err(database_error)?;
     Ok(Json(rows))
 }
 
