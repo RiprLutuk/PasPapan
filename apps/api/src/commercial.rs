@@ -30,6 +30,7 @@ pub struct Document {
     #[serde(default)]
     notes: String,
     lines: Vec<Line>,
+    idempotency_key: Option<Uuid>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -213,10 +214,26 @@ pub async fn document(
             "invoice and vendor bill totals must be positive",
         ));
     }
+    let snapshot = json!({"kind":b.kind,"counterparty_id":b.counterparty_id,"issue_date":b.issue_date,"due_date":b.due_date,"notes":b.notes.trim(),"lines":b.lines.iter().zip(line_totals.iter()).map(|(line,(quantity,_))|json!({"description":line.description.trim(),"quantity_milli":quantity,"unit_price_cents":line.unit_price_cents})).collect::<Vec<_>>()});
     let id = Uuid::now_v7();
     let number = format!("{}-{}", b.kind.to_uppercase(), id.simple());
     let mut tx = s.pool.begin().await.map_err(database_error)?;
     people::lock_company(&mut tx, c.company_id).await?;
+    if let Some(key) = b.idempotency_key {
+        let prior=sqlx::query_as::<_,(Uuid,String,i64,Option<Uuid>,Value,Option<Uuid>)>("SELECT id,number,total_cents,journal_id,request_snapshot,created_by FROM commercial_documents WHERE company_id=$1 AND idempotency_key=$2")
+            .bind(c.company_id).bind(key).fetch_optional(&mut *tx).await.map_err(database_error)?;
+        if let Some((id, number, total, journal, previous, actor)) = prior {
+            if previous != snapshot || actor != Some(c.user_id) {
+                return Err(ApiError::Conflict(
+                    "document key already used for a different request",
+                ));
+            }
+            tx.commit().await.map_err(database_error)?;
+            return Ok(Json(
+                json!({"id":id,"number":number,"total_cents":total,"journal_posted":journal.is_some(),"duplicate":true}),
+            ));
+        }
+    }
     if let Some(customer) = b.counterparty_id {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM commercial_customers WHERE id=$1 AND company_id=$2)",
@@ -230,7 +247,7 @@ pub async fn document(
             return Err(ApiError::BadRequest("customer not found"));
         }
     }
-    sqlx::query("INSERT INTO commercial_documents(id,company_id,kind,number,counterparty_id,status,issue_date,due_date,total_cents,notes,created_by) VALUES($1,$2,$3,$4,$5,'issued',$6::date,$7::date,$8,$9,$10)").bind(id).bind(c.company_id).bind(&b.kind).bind(&number).bind(b.counterparty_id).bind(&b.issue_date).bind(b.due_date).bind(total).bind(b.notes.trim()).bind(c.user_id).execute(&mut *tx).await.map_err(database_error)?;
+    sqlx::query("INSERT INTO commercial_documents(id,company_id,kind,number,counterparty_id,status,issue_date,due_date,total_cents,notes,created_by,idempotency_key,request_snapshot) VALUES($1,$2,$3,$4,$5,'issued',$6::date,$7::date,$8,$9,$10,$11,$12)").bind(id).bind(c.company_id).bind(&b.kind).bind(&number).bind(b.counterparty_id).bind(&b.issue_date).bind(b.due_date).bind(total).bind(b.notes.trim()).bind(c.user_id).bind(b.idempotency_key).bind(b.idempotency_key.map(|_|snapshot)).execute(&mut *tx).await.map_err(database_error)?;
     for (x, (milli, line_total)) in b.lines.into_iter().zip(line_totals) {
         let quantity = format!("{}.{:03}", milli / 1000, milli % 1000);
         sqlx::query("INSERT INTO commercial_document_lines(id,document_id,description,quantity,unit_price_cents,total_cents) VALUES($1,$2,$3,$4::text::numeric,$5,$6)").bind(Uuid::now_v7()).bind(id).bind(x.description.trim()).bind(quantity).bind(x.unit_price_cents).bind(line_total).execute(&mut *tx).await.map_err(database_error)?;
@@ -281,7 +298,7 @@ pub async fn document(
     }
     tx.commit().await.map_err(database_error)?;
     Ok(Json(
-        json!({"id":id,"number":number,"total_cents":total,"journal_posted":journal.is_some()}),
+        json!({"id":id,"number":number,"total_cents":total,"journal_posted":journal.is_some(),"duplicate":false}),
     ))
 }
 pub async fn payment(

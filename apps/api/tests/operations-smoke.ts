@@ -110,6 +110,15 @@ try {
 	await call('/v1/admin/commercial/ledger-mapping',admin.cookie,{cash_account_id:cashAccount.id,receivable_account_id:receivable.id,revenue_account_id:incomeAccount.id});
 	const foreignCustomer=(await call('/v1/admin/commercial/customers',foreign.cookie,{name:'Foreign confidential',email:'foreign@example.test'})).body;
 	const commonDocument={kind:'invoice',issue_date:'2020-01-15',counterparty_id:null,due_date:null,notes:'',lines:[{description:'fixture',quantity:1,unit_price_cents:1000}]};
+	const documentKey=crypto.randomUUID(),keyedDocument={...commonDocument,idempotency_key:documentKey};
+	const documentRace=await Promise.all(Array.from({length:2},()=>fetch(base+'/v1/admin/commercial',{method:'POST',headers:{cookie:admin.cookie,'content-type':'application/json',Origin:origin,...(process.env.API_INTERNAL_KEY?{'x-paspapan-service-key':process.env.API_INTERNAL_KEY}:{})},body:JSON.stringify(keyedDocument)})));
+	assert.deepEqual(documentRace.map(r=>r.status),[200,200]);
+	const documentResults=await Promise.all(documentRace.map(r=>r.json()));assert.equal(documentResults[0].id,documentResults[1].id);
+	assert.equal(sql(`SELECT count(*) FROM commercial_documents WHERE company_id='${admin.company}' AND idempotency_key='${documentKey}'`),'1');
+	assert.equal(sql(`SELECT count(*) FROM accounting_journals WHERE company_id='${admin.company}' AND source_type='commercial_invoice' AND source_id='${documentResults[0].id}'`),'1');
+	await call('/v1/admin/commercial',admin.cookie,{...keyedDocument,notes:'changed'},409);
+	const otherTenantDocument=(await call('/v1/admin/commercial',foreign.cookie,keyedDocument)).body;
+	assert.notEqual(otherTenantDocument.id,documentResults[0].id);
 	await call('/v1/admin/commercial',admin.cookie,{...commonDocument,counterparty_id:foreignCustomer.id},400);
 	const badCustomer=Bun.spawnSync(['psql',database,'-X','-v','ON_ERROR_STOP=1','-c',`INSERT INTO commercial_documents(id,company_id,kind,number,counterparty_id,issue_date) VALUES(gen_random_uuid(),'${admin.company}','quote','BAD-TENANT','${foreignCustomer.id}','2020-01-01')`]);
 	assert.notEqual(badCustomer.exitCode,0);assert(badCustomer.stderr.toString().includes('commercial_documents_customer_tenant_fk'));

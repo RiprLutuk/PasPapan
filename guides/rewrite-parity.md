@@ -136,6 +136,9 @@ API pembayaran menerima `idempotency_key` UUID opsional: retry dengan isi dan pe
 sama mengembalikan transaksi awal, sedangkan penggunaan ulang untuk isi berbeda ditolak.
 Klien harus menyimpan dan memakai kembali kunci tersebut saat respons belum diketahui;
 permintaan lama tanpa kunci tidak memperoleh perlindungan retry otomatis.
+Penerbitan dokumen komersial juga menerima kunci idempoten. Formulir menyimpan permintaan
+yang belum terkonfirmasi di tab browser agar bisa dikirim ulang tanpa menerbitkan dokumen
+atau jurnal kedua; klien lama tanpa kunci tidak mendapatkan perlindungan retry tersebut.
 Halaman komersial menampilkan nominal terbayar, sisa, serta 50 pembayaran terbaru dan
 status jurnalnya. Permintaan pembayaran yang belum terkonfirmasi disimpan di tab browser,
 terikat pada akun dan perusahaan, agar dapat dikirim ulang dengan kunci yang sama.
