@@ -706,6 +706,7 @@ try {
 		const payment={kind:'disbursement',amount_cents:50000,reference:`${kind}-payment`};
 		await call(`/v1/requests/${financial.id}/payments`,worker.cookie,payment,403);
 		await call(`/v1/requests/${financial.id}/payments`,foreign.cookie,undefined,403);
+		await call(`/v1/requests/${financial.id}/payment-summary`,foreign.cookie,undefined,403);
 		await call(`/v1/requests/${financial.id}/payments`,admin.cookie,payment,201);
 		await call(`/v1/requests/${financial.id}/payments`,admin.cookie,payment,201);
 		await call(`/v1/requests/${financial.id}/payments`,admin.cookie,{...payment,amount_cents:40000},409);
@@ -714,6 +715,9 @@ try {
 		assert.equal(sql(`SELECT count(*) FROM request_payments WHERE company_id='${admin.company}' AND reference='${payment.reference}'`),'1');
 		await call(`/v1/requests/${financial.id}/payments`,admin.cookie,{...payment,amount_cents:50001,reference:`${kind}-overpaid`},409);
 		await call(`/v1/requests/${financial.id}/payments`,admin.cookie,{kind:'repayment',amount_cents:10000,reference:`${kind}-repayment`},kind==='cash_advance'?201:409);
+		const summary=(await call(`/v1/requests/${financial.id}/payment-summary`,worker.cookie)).body;
+		assert.equal(summary.requested_cents,'100000');assert.equal(summary.disbursed_cents,'50000');assert.equal(summary.remaining_disbursement_cents,'50000');
+		assert.equal(summary.outstanding_repayment_cents,kind==='cash_advance'?'40000':null);
 		assert.equal((await call(`/v1/requests/${financial.id}/payments`,worker.cookie)).body.length,kind==='cash_advance'?2:1);
 	}
 	const policyRule={label:'Configured contribution',kind:'deduction',rate_bps:200,fixed_amount:0,basis_cap:5000000};

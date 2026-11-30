@@ -420,6 +420,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/v1/requests/{id}/payments",
             get(request_payments::list).post(request_payments::record),
         )
+        .route(
+            "/v1/requests/{id}/payment-summary",
+            get(request_payments::summary),
+        )
         .route("/v1/schedule", get(my_schedule))
         .route("/v1/attendance/history", get(attendance_history))
         .route("/v1/notifications", get(my_notifications))

@@ -37,6 +37,21 @@ pub async fn list(
     let rows=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('id',id,'kind',kind,'amount_cents',amount_cents,'reference',reference,'recorded_at',recorded_at) FROM request_payments WHERE company_id=$1 AND request_id=$2 ORDER BY recorded_at,id").bind(context.company_id).bind(id).fetch_all(&state.pool).await.map_err(database_error)?;
     Ok(Json(json!(rows)))
 }
+pub async fn summary(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    let context = authenticated_context(&state.pool, &headers).await?;
+    let manages = context
+        .capabilities
+        .iter()
+        .any(|v| v == access::PAYROLL_MANAGE);
+    let result=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('kind',q.kind,'requested_cents',(q.amount_cents::numeric)::text,'disbursed_cents',COALESCE(sum(p.amount_cents) FILTER(WHERE p.kind='disbursement'),0)::text,'repaid_cents',COALESCE(sum(p.amount_cents) FILTER(WHERE p.kind='repayment'),0)::text,'remaining_disbursement_cents',(q.amount_cents::numeric-COALESCE(sum(p.amount_cents) FILTER(WHERE p.kind='disbursement'),0))::text,'outstanding_repayment_cents',CASE WHEN q.kind='cash_advance' THEN (COALESCE(sum(p.amount_cents) FILTER(WHERE p.kind='disbursement'),0)-COALESCE(sum(p.amount_cents) FILTER(WHERE p.kind='repayment'),0))::text ELSE NULL END) FROM workforce_requests q LEFT JOIN request_payments p ON p.company_id=q.company_id AND p.request_id=q.id WHERE q.company_id=$1 AND q.id=$2 AND (q.user_id=$3 OR $4) AND q.kind IN ('cash_advance','reimbursement') GROUP BY q.id")
+        .bind(context.company_id).bind(id).bind(context.user_id).bind(manages).fetch_optional(&state.pool).await.map_err(database_error)?
+        .ok_or(ApiError::Forbidden)?;
+    Ok(Json(result))
+}
 pub async fn record(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,

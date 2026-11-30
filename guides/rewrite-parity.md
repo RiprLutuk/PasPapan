@@ -31,6 +31,7 @@ Workflow aplikasi pada matriks ini sudah mempunyai implementasi BE dan FE. Integ
 - Saldo cuti memakai tahun lokal perusahaan. Penurunan kuota bawaan ditolak bila kuota baru lebih kecil daripada reservasi tahun berjalan atau mendatang bagi karyawan tanpa kuota khusus; kuota khusus tetap diperiksa terpisah.
 - Pencairan/cicilan menolak pengajuan belum disetujui, pencatatan sendiri, referensi yang dipakai untuk transaksi berbeda dan nominal di atas sisa yang sah.
 - Retry pencairan/cicilan dengan referensi, pengguna, pengajuan, jenis, dan jumlah yang sama mengembalikan hasil sukses tanpa menambah catatan; referensi yang sama dengan isi berbeda tetap ditolak.
+- Ringkasan kasbon dan reimbursement menampilkan nilai yang disetujui, dicairkan, belum dicairkan, dan sisa pengembalian; nilai dihitung server dan akses dibatasi pemilik atau pengelola payroll.
 - Template dokumen membatasi variabel, mengisi data tenant yang tepat dan mempertahankan snapshot setelah template diedit. PDF browser diuji dengan font lokal; teks HTML tidak dieksekusi.
 - Payroll menguji batas tarif efektif/progresif, prorata, THR, penghasilan tidak kena pajak, kategori yang tidak lengkap, snapshot berversi, dan rekening ekspor yang tidak berubah sesudah publikasi.
 - Periode payroll baru tidak boleh bertabrakan dalam satu perusahaan. THR dan komponen tambahan dimasukkan ke periode terkait; model saat ini belum menyediakan jenis payroll tambahan dengan periode yang sama. Periode lama tidak diubah otomatis.
