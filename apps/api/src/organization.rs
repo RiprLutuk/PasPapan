@@ -80,9 +80,11 @@ pub async fn leave_balances(
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let context = authenticated_context(&state.pool, &headers).await?;
     let rows=sqlx::query_scalar::<_,Value>(
-        "SELECT jsonb_build_object('id',r.id,'name',r.name,'year',extract(year FROM CURRENT_DATE)::int,'days',COALESCE(e.days+e.carryover_days,r.annual_days),
-            'reserved_days',COALESCE((SELECT sum(q.charged_leave_days) FROM workforce_requests q WHERE q.company_id=r.company_id AND q.user_id=$2 AND q.leave_type_id=r.id AND q.status IN ('pending_manager','pending_admin','approved') AND extract(year FROM q.starts_on)=extract(year FROM CURRENT_DATE)),0))
-         FROM organization_reference_data r LEFT JOIN employee_leave_entitlements e ON e.company_id=r.company_id AND e.leave_type_id=r.id AND e.user_id=$2 AND e.year=extract(year FROM CURRENT_DATE)::int
+        "SELECT jsonb_build_object('id',r.id,'name',r.name,'year',local_year.year,'days',COALESCE(e.days+e.carryover_days,r.annual_days),
+            'reserved_days',COALESCE((SELECT sum(q.charged_leave_days) FROM workforce_requests q WHERE q.company_id=r.company_id AND q.user_id=$2 AND q.leave_type_id=r.id AND q.status IN ('pending_manager','pending_admin','approved') AND extract(year FROM q.starts_on)=local_year.year),0))
+         FROM organization_reference_data r JOIN companies c ON c.id=r.company_id
+         CROSS JOIN LATERAL (SELECT extract(year FROM now() AT TIME ZONE c.timezone)::int AS year) local_year
+         LEFT JOIN employee_leave_entitlements e ON e.company_id=r.company_id AND e.leave_type_id=r.id AND e.user_id=$2 AND e.year=local_year.year
          WHERE r.company_id=$1 AND r.kind='leave_type' AND r.active ORDER BY r.name",
     ).bind(context.company_id).bind(context.user_id).fetch_all(&state.pool).await.map_err(database_error)?;
     Ok(Json(rows))
@@ -172,6 +174,25 @@ pub async fn save(
         .bind(context.company_id).bind(&body.kind).bind(body.name.trim()).bind(id).fetch_one(&mut *tx).await.map_err(database_error)?;
     if duplicate {
         return Err(ApiError::Conflict("reference name already exists"));
+    }
+    if body.id.is_some() && body.kind == "leave_type" {
+        let exceeds: bool = sqlx::query_scalar("SELECT EXISTS(
+            SELECT 1 FROM workforce_requests q
+            JOIN companies c ON c.id=q.company_id
+            LEFT JOIN employee_leave_entitlements e ON e.company_id=q.company_id AND e.user_id=q.user_id AND e.leave_type_id=q.leave_type_id AND e.year=extract(year FROM q.starts_on)::int
+            WHERE q.company_id=$1 AND q.leave_type_id=$2 AND e.user_id IS NULL
+              AND EXISTS(SELECT 1 FROM organization_reference_data r WHERE r.company_id=$1 AND r.id=$2 AND r.kind='leave_type' AND r.annual_days>$3)
+              AND q.status IN ('pending_manager','pending_admin','approved')
+              AND extract(year FROM q.starts_on) >= extract(year FROM now() AT TIME ZONE c.timezone)
+            GROUP BY q.user_id,extract(year FROM q.starts_on)
+            HAVING sum(q.charged_leave_days)>$3::bigint)")
+            .bind(context.company_id).bind(id).bind(body.annual_days)
+            .fetch_one(&mut *tx).await.map_err(database_error)?;
+        if exceeds {
+            return Err(ApiError::Conflict(
+                "default allowance cannot be lower than reserved leave",
+            ));
+        }
     }
     if body.id.is_some() {
         let affected = sqlx::query("UPDATE organization_reference_data SET name=$4,active=$5,holiday_date=$6::text::date,annual_days=$7,version=version+1,updated_at=now() WHERE company_id=$1 AND id=$2 AND kind=$3 AND version=$8")

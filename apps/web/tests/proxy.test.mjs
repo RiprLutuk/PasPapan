@@ -57,3 +57,17 @@ test('production proxy has no hardcoded service-key fallback', async () => {
     assert.doesNotMatch(container, /ENV API_INTERNAL_KEY=/);
     assert.doesNotMatch(wrangler, /API_INTERNAL_KEY/);
 });
+
+test('proxy forwards SSE replay cursor without exposing a session cookie', async (t) => {
+    t.mock.method(globalThis,'fetch',async (_url,options)=>{
+        assert.equal(options.headers.get('last-event-id'),'123');
+        assert.equal(options.headers.get('cookie'),'paspapan_session=fixture');
+        return new Response('id: 124\nevent: collaboration_changed\ndata: {}\n\n',{headers:{'content-type':'text/event-stream'}});
+    });
+    const item=event('https://paspapan.pages.dev');
+    item.url=new URL('/v1/events/stream','https://paspapan.pages.dev');
+    item.request=new Request(item.url,{headers:{'last-event-id':'123',cookie:'paspapan_session=fixture'}});
+    const response=await handle({event:item,resolve:()=>{throw Error('unexpected');}});
+    assert.match(await response.text(),/id: 124/);
+    assert.equal(response.headers.get('set-cookie'),null);
+});

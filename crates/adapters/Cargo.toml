@@ -13,5 +13,6 @@ sha2.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net"] }
 tokio-rustls.workspace = true
+ttf-parser = "0.25"
 webpki-roots.workspace = true
 

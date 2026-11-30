@@ -1,0 +1,1 @@
+ALTER TABLE pos_products ADD COLUMN version BIGINT NOT NULL DEFAULT 1 CHECK(version > 0);

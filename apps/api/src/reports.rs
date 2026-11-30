@@ -14,10 +14,29 @@ async fn ctx(s: &AppState, h: &axum::http::HeaderMap) -> Result<AuthContext, Api
     require_capability(&c, access::REPORTS_VIEW)?;
     Ok(c)
 }
-fn csv_cell(value: &str) -> String {
-    format!("\"{}\"", value.replace('"', "\"\""))
+fn require_report_domain(context: &AuthContext, key: &str) -> Result<(), ApiError> {
+    let capability = paspapan_adapters::report_access::required_capability(key)
+        .ok_or(ApiError::BadRequest("unknown report"))?;
+    require_capability(context, capability)
 }
-fn csv_response(filename: &str, header_line: &str, rows: Vec<Vec<String>>) -> Response {
+fn csv_cell(value: &str) -> String {
+    let dangerous = value.starts_with(['\t', '\r', '\n'])
+        || value.trim_start().starts_with(['=', '+', '-', '@']);
+    format!(
+        "\"{}{}\"",
+        if dangerous { "'" } else { "" },
+        value.replace('"', "\"\"")
+    )
+}
+
+fn csv_response(filename: &str, header_line: &str, mut rows: Vec<Vec<String>>) -> Response {
+    let partial = rows.len() > 10_000;
+    rows.truncate(10_000);
+    let filename = if partial {
+        filename.replace(".csv", "-partial.csv")
+    } else {
+        filename.to_owned()
+    };
     let mut out = format!("{header_line}\n");
     for row in rows {
         out.push_str(
@@ -32,6 +51,10 @@ fn csv_response(filename: &str, header_line: &str, rows: Vec<Vec<String>>) -> Re
         ([
             (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
             (
+                header::HeaderName::from_static("x-report-truncated"),
+                if partial { "true" } else { "false" },
+            ),
+            (
                 header::CONTENT_DISPOSITION,
                 &format!("attachment; filename={filename}"),
             ),
@@ -40,42 +63,8 @@ fn csv_response(filename: &str, header_line: &str, rows: Vec<Vec<String>>) -> Re
     )
         .into_response()
 }
-fn pdf_escape(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('(', "\\(")
-        .replace(')', "\\)")
-}
 pub(crate) fn pdf_response(filename: &str, title: &str, lines: Vec<String>) -> Response {
-    let mut text = format!(
-        "BT /F1 18 Tf 50 790 Td ({}) Tj /F1 10 Tf 0 -28 Td ",
-        pdf_escape(title)
-    );
-    for line in lines.into_iter().take(45) {
-        text.push_str(&format!("({}) Tj 0 -15 Td ", pdf_escape(&line)));
-    }
-    text.push_str("ET");
-    let objects=["<< /Type /Catalog /Pages 2 0 R >>".to_owned(),"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_owned(),"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),format!("<< /Length {} >>\nstream\n{}\nendstream",text.len(),text)];
-    let mut out = b"%PDF-1.4\n".to_vec();
-    let mut offsets = Vec::new();
-    for (index, obj) in objects.iter().enumerate() {
-        offsets.push(out.len());
-        out.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", index + 1, obj).as_bytes());
-    }
-    let xref = out.len();
-    out.extend_from_slice(
-        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
-    );
-    for offset in offsets {
-        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
-    }
-    out.extend_from_slice(
-        format!(
-            "trailer << /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF",
-            objects.len() + 1
-        )
-        .as_bytes(),
-    );
+    let bytes = paspapan_adapters::pdf::render(title, &lines);
     (
         [
             (header::CONTENT_TYPE, "application/pdf"),
@@ -84,12 +73,44 @@ pub(crate) fn pdf_response(filename: &str, title: &str, lines: Vec<String>) -> R
                 &format!("attachment; filename={filename}"),
             ),
         ],
-        out,
+        bytes,
     )
         .into_response()
 }
+
 async fn pdf_lines(s: &AppState, company_id: Uuid, key: &str) -> Result<Vec<String>, ApiError> {
-    let rows=match key {"attendance"=>sqlx::query_scalar::<_,String>("SELECT concat(u.full_name,' — ',a.attendance_date::text,' — ',CASE WHEN a.checked_in_at IS NULL THEN 'Belum check-in' ELSE 'Hadir' END) FROM attendances a JOIN users u ON u.id=a.user_id WHERE a.company_id=$1 ORDER BY a.attendance_date DESC LIMIT 40").bind(company_id).fetch_all(&s.pool).await.map_err(database_error)?,"payroll"=>sqlx::query_scalar::<_,String>("SELECT concat(u.full_name,' — ',p.period_end::text,' — Rp ',r.net_amount::text) FROM payroll_records r JOIN payroll_periods p ON p.id=r.period_id JOIN users u ON u.id=r.user_id WHERE r.company_id=$1 ORDER BY p.period_end DESC LIMIT 40").bind(company_id).fetch_all(&s.pool).await.map_err(database_error)?,"leave"=>sqlx::query_scalar::<_,String>("SELECT concat(u.full_name,' — ',r.starts_on::text,' s/d ',r.ends_on::text,' — ',r.status) FROM workforce_requests r JOIN users u ON u.id=r.user_id WHERE r.company_id=$1 AND r.kind='leave' ORDER BY r.created_at DESC LIMIT 40").bind(company_id).fetch_all(&s.pool).await.map_err(database_error)?,_=>sqlx::query_scalar::<_,String>("SELECT concat(j.number,' — ',j.entry_date::text,' — ',a.code,' — D ',l.debit_cents::text,' / K ',l.credit_cents::text) FROM accounting_journals j JOIN accounting_journal_lines l ON l.journal_id=j.id JOIN accounting_accounts a ON a.id=l.account_id WHERE j.company_id=$1 AND j.status='posted' ORDER BY j.entry_date DESC LIMIT 40").bind(company_id).fetch_all(&s.pool).await.map_err(database_error)?};
+    if key == "attendance" {
+        let rows = sqlx::query_as::<_, paspapan_adapters::report_access::AttendanceExportRow>(
+            paspapan_adapters::report_access::ATTENDANCE_EXPORT_SQL,
+        )
+        .bind(company_id)
+        .bind(1_001_i64)
+        .fetch_all(&s.pool)
+        .await
+        .map_err(database_error)?;
+        return Ok(rows
+            .into_iter()
+            .map(|r| [r.0, r.1, r.2, r.3, r.4, r.5, r.6].join(" | "))
+            .collect());
+    }
+    if key == "payroll" {
+        let rows = sqlx::query_as::<_, paspapan_adapters::report_access::PayrollExportRow>(
+            paspapan_adapters::report_access::PAYROLL_EXPORT_SQL,
+        )
+        .bind(company_id)
+        .bind(1_001_i64)
+        .fetch_all(&s.pool)
+        .await
+        .map_err(database_error)?;
+        return Ok(rows
+            .into_iter()
+            .map(|r| [r.0, r.1, r.2, r.3, r.4, r.5].join(" | "))
+            .collect());
+    }
+    if key == "pos" {
+        return sqlx::query_scalar::<_,String>("SELECT concat(receipt_number,' | ',created_at::date::text,' | ',status,' | ',total_cents::text,' cents') FROM pos_sales WHERE company_id=$1 ORDER BY created_at DESC,id DESC LIMIT 1001").bind(company_id).fetch_all(&s.pool).await.map_err(database_error);
+    }
+    let rows=match key {"leave"=>sqlx::query_scalar::<_,String>("SELECT concat(u.full_name,' — ',r.starts_on::text,' s/d ',r.ends_on::text,' — ',r.status) FROM workforce_requests r JOIN users u ON u.id=r.user_id WHERE r.company_id=$1 AND r.kind='leave' ORDER BY r.created_at DESC LIMIT 1001").bind(company_id).fetch_all(&s.pool).await.map_err(database_error)?,_=>sqlx::query_scalar::<_,String>("SELECT concat(j.number,' — ',j.entry_date::text,' — ',a.code,' — D ',l.debit_cents::text,' / K ',l.credit_cents::text) FROM accounting_journals j JOIN accounting_journal_lines l ON l.journal_id=j.id JOIN accounting_accounts a ON a.id=l.account_id WHERE j.company_id=$1 AND j.status='posted' ORDER BY j.entry_date DESC LIMIT 1001").bind(company_id).fetch_all(&s.pool).await.map_err(database_error)?};
     Ok(rows)
 }
 pub async fn report_pdf(
@@ -100,56 +121,73 @@ pub async fn report_pdf(
     let c = ctx(&s, &h).await?;
     if !matches!(
         key.as_str(),
-        "attendance" | "payroll" | "leave" | "accounting"
+        "attendance" | "payroll" | "leave" | "accounting" | "pos"
     ) {
         return Err(ApiError::BadRequest("unknown report"));
     }
-    Ok(pdf_response(
-        &format!("{key}-report.pdf"),
-        &format!("PasPapan — {} report", key),
-        pdf_lines(&s, c.company_id, &key).await?,
-    ))
+    require_report_domain(&c, &key)?;
+    let mut lines = pdf_lines(&s, c.company_id, &key).await?;
+    let partial = lines.len() > 1_000;
+    lines.truncate(1_000);
+    if partial {
+        lines.insert(
+            0,
+            "PARTIAL REPORT: only the newest 1,000 rows are included.".to_owned(),
+        );
+    }
+    let filename = if partial {
+        format!("{key}-report-partial.pdf")
+    } else {
+        format!("{key}-report.pdf")
+    };
+    let mut response = pdf_response(&filename, &format!("PasPapan — {} report", key), lines);
+    response.headers_mut().insert(
+        "x-report-truncated",
+        axum::http::HeaderValue::from_static(if partial { "true" } else { "false" }),
+    );
+    Ok(response)
 }
 pub async fn attendance_csv(
     State(s): State<AppState>,
     h: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
     let c = ctx(&s, &h).await?;
-    let rows=sqlx::query_as::<_,(String,String,String,String,String)>("SELECT u.name,u.email,coalesce(a.check_in_at::text,''),coalesce(a.check_out_at::text,''),a.status FROM attendances a JOIN users u ON u.id=a.user_id WHERE a.company_id=$1 ORDER BY a.check_in_at DESC LIMIT 10000").bind(c.company_id).fetch_all(&s.pool).await.map_err(database_error)?;
-    let mut out = "name,email,check_in_at,check_out_at,status\n".to_string();
-    for (name, email, check_in, check_out, status) in rows {
-        out.push_str(&format!(
-            "{},{},{},{},{}\n",
-            csv_cell(&name),
-            csv_cell(&email),
-            csv_cell(&check_in),
-            csv_cell(&check_out),
-            csv_cell(&status)
-        ));
-    }
-    Ok((
-        [
-            (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
-            (
-                header::CONTENT_DISPOSITION,
-                "attachment; filename=attendance-report.csv",
-            ),
-        ],
-        out,
+    require_report_domain(&c, "attendance")?;
+    let rows = sqlx::query_as::<_, paspapan_adapters::report_access::AttendanceExportRow>(
+        paspapan_adapters::report_access::ATTENDANCE_EXPORT_SQL,
     )
-        .into_response())
+    .bind(c.company_id)
+    .bind(10_001_i64)
+    .fetch_all(&s.pool)
+    .await
+    .map_err(database_error)?;
+    Ok(csv_response(
+        "attendance-report.csv",
+        paspapan_adapters::report_access::ATTENDANCE_EXPORT_HEADER,
+        rows.into_iter()
+            .map(|r| vec![r.0, r.1, r.2, r.3, r.4, r.5, r.6])
+            .collect(),
+    ))
 }
 pub async fn payroll_csv(
     State(s): State<AppState>,
     h: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
     let c = ctx(&s, &h).await?;
-    let rows=sqlx::query_as::<_,(String,String,String,String,String)>("SELECT u.full_name,u.email,p.period_start::text,p.period_end::text,r.net_amount::text FROM payroll_records r JOIN payroll_periods p ON p.id=r.period_id JOIN users u ON u.id=r.user_id WHERE r.company_id=$1 ORDER BY p.period_end DESC,u.full_name LIMIT 10000").bind(c.company_id).fetch_all(&s.pool).await.map_err(database_error)?;
+    require_report_domain(&c, "payroll")?;
+    let rows = sqlx::query_as::<_, paspapan_adapters::report_access::PayrollExportRow>(
+        paspapan_adapters::report_access::PAYROLL_EXPORT_SQL,
+    )
+    .bind(c.company_id)
+    .bind(10_001_i64)
+    .fetch_all(&s.pool)
+    .await
+    .map_err(database_error)?;
     Ok(csv_response(
         "payroll-report.csv",
-        "employee,email,period_start,period_end,net_amount",
+        paspapan_adapters::report_access::PAYROLL_EXPORT_HEADER,
         rows.into_iter()
-            .map(|row| vec![row.0, row.1, row.2, row.3, row.4])
+            .map(|row| vec![row.0, row.1, row.2, row.3, row.4, row.5])
             .collect(),
     ))
 }
@@ -158,7 +196,8 @@ pub async fn leave_csv(
     h: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
     let c = ctx(&s, &h).await?;
-    let rows=sqlx::query_as::<_,(String,String,String,String,String,String)>("SELECT u.full_name,u.email,r.starts_on::text,r.ends_on::text,r.status,r.reason FROM workforce_requests r JOIN users u ON u.id=r.user_id WHERE r.company_id=$1 AND r.kind='leave' ORDER BY r.created_at DESC LIMIT 10000").bind(c.company_id).fetch_all(&s.pool).await.map_err(database_error)?;
+    require_report_domain(&c, "leave")?;
+    let rows=sqlx::query_as::<_,(String,String,String,String,String,String)>("SELECT u.full_name,u.email,r.starts_on::text,r.ends_on::text,r.status,r.reason FROM workforce_requests r JOIN users u ON u.id=r.user_id WHERE r.company_id=$1 AND r.kind='leave' ORDER BY r.created_at DESC LIMIT 10001").bind(c.company_id).fetch_all(&s.pool).await.map_err(database_error)?;
     Ok(csv_response(
         "leave-report.csv",
         "employee,email,starts_on,ends_on,status,reason",
@@ -172,7 +211,8 @@ pub async fn accounting_csv(
     h: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
     let c = ctx(&s, &h).await?;
-    let rows=sqlx::query_as::<_,(String,String,String,String,i64,i64,String)>("SELECT j.number,j.entry_date::text,j.reference,a.code,l.debit_cents,l.credit_cents,j.description FROM accounting_journals j JOIN accounting_journal_lines l ON l.journal_id=j.id JOIN accounting_accounts a ON a.id=l.account_id WHERE j.company_id=$1 AND j.status='posted' ORDER BY j.entry_date DESC,j.number LIMIT 10000").bind(c.company_id).fetch_all(&s.pool).await.map_err(database_error)?;
+    require_report_domain(&c, "accounting")?;
+    let rows=sqlx::query_as::<_,(String,String,String,String,i64,i64,String)>("SELECT j.number,j.entry_date::text,j.reference,a.code,l.debit_cents,l.credit_cents,j.description FROM accounting_journals j JOIN accounting_journal_lines l ON l.journal_id=j.id JOIN accounting_accounts a ON a.id=l.account_id WHERE j.company_id=$1 AND j.status='posted' ORDER BY j.entry_date DESC,j.number LIMIT 10001").bind(c.company_id).fetch_all(&s.pool).await.map_err(database_error)?;
     Ok(csv_response(
         "accounting-ledger.csv",
         "journal,entry_date,reference,account,debit_cents,credit_cents,description",
@@ -191,13 +231,51 @@ pub async fn accounting_csv(
             .collect(),
     ))
 }
+/// POS sale amounts are integer cents; refunds are separate statuses, not positive revenue.
+pub async fn pos_csv(
+    State(s): State<AppState>,
+    h: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
+    let c = ctx(&s, &h).await?;
+    require_report_domain(&c, "pos")?;
+    let rows=sqlx::query_as::<_,(String,String,String,String,i64,i64,i64,i64,String,String)>("SELECT p.receipt_number,p.created_at::text,p.status,p.payment_method,p.subtotal_cents,p.discount_cents,p.tax_cents,p.total_cents,COALESCE(u.full_name,''),COALESCE(p.refunded_at::text,'') FROM pos_sales p LEFT JOIN users u ON u.id=p.cashier_id WHERE p.company_id=$1 ORDER BY p.created_at DESC,p.id DESC LIMIT 10001")
+        .bind(c.company_id).fetch_all(&s.pool).await.map_err(database_error)?;
+    Ok(csv_response(
+        "pos-sales.csv",
+        "receipt,created_at,status,payment_method,subtotal_cents,discount_cents,tax_cents,total_cents,cashier,refunded_at",
+        rows.into_iter()
+            .map(|r| {
+                vec![
+                    r.0,
+                    r.1,
+                    r.2,
+                    r.3,
+                    r.4.to_string(),
+                    r.5.to_string(),
+                    r.6.to_string(),
+                    r.7.to_string(),
+                    r.8,
+                    r.9,
+                ]
+            })
+            .collect(),
+    ))
+}
+
 pub async fn schedules(
     State(s): State<AppState>,
     h: axum::http::HeaderMap,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let c = ctx(&s, &h).await?;
-    let rows=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('id',id,'report_key',report_key,'format',format,'frequency',frequency,'recipient_email',recipient_email,'is_active',is_active,'next_run_at',next_run_at) FROM report_schedules WHERE company_id=$1 ORDER BY created_at DESC")
-        .bind(c.company_id).fetch_all(&s.pool).await.map_err(database_error)?;
+    let allowed: Vec<&str> = ["attendance", "payroll", "leave", "accounting", "pos"]
+        .into_iter()
+        .filter(|key| {
+            paspapan_adapters::report_access::required_capability(key)
+                .is_some_and(|permission| c.capabilities.iter().any(|p| p == permission))
+        })
+        .collect();
+    let rows=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('id',id,'report_key',report_key,'format',format,'frequency',frequency,'recipient_email',recipient_email,'is_active',is_active,'next_run_at',next_run_at,'version',version) FROM report_schedules WHERE company_id=$1 AND report_key=ANY($2) ORDER BY created_at DESC")
+        .bind(c.company_id).bind(allowed).fetch_all(&s.pool).await.map_err(database_error)?;
     Ok(Json(rows))
 }
 pub async fn create_schedule(
@@ -207,9 +285,10 @@ pub async fn create_schedule(
 ) -> Result<Json<Value>, ApiError> {
     require_trusted_origin(&h, &s.app_origin)?;
     let c = ctx(&s, &h).await?;
+    require_report_domain(&c, &b.report_key)?;
     if !matches!(
         b.report_key.as_str(),
-        "attendance" | "payroll" | "leave" | "accounting"
+        "attendance" | "payroll" | "leave" | "accounting" | "pos"
     ) || !matches!(b.format.as_str(), "csv" | "pdf")
         || !matches!(b.frequency.as_str(), "daily" | "weekly" | "monthly")
         || !b.recipient_email.contains('@')
@@ -220,4 +299,57 @@ pub async fn create_schedule(
     let id = Uuid::now_v7();
     sqlx::query("INSERT INTO report_schedules(id,company_id,report_key,format,frequency,recipient_email,next_run_at,created_by) VALUES($1,$2,$3,$4,$5,$6,NOW(),$7)").bind(id).bind(c.company_id).bind(b.report_key).bind(b.format).bind(b.frequency).bind(b.recipient_email.trim()).bind(c.user_id).execute(&s.pool).await.map_err(database_error)?;
     Ok(Json(json!({"id":id})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleStatus {
+    active: bool,
+    version: i64,
+}
+
+pub async fn set_schedule_status(
+    State(s): State<AppState>,
+    h: axum::http::HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(b): Json<ScheduleStatus>,
+) -> Result<Json<Value>, ApiError> {
+    require_trusted_origin(&h, &s.app_origin)?;
+    let c = ctx(&s, &h).await?;
+    if b.version < 1 {
+        return Err(ApiError::BadRequest("invalid schedule version"));
+    }
+    let mut tx = s.pool.begin().await.map_err(database_error)?;
+    let existing=sqlx::query_as::<_,(String,bool,i64)>("SELECT report_key,is_active,version FROM report_schedules WHERE id=$1 AND company_id=$2 FOR UPDATE")
+        .bind(id).bind(c.company_id).fetch_optional(&mut *tx).await.map_err(database_error)?.ok_or(ApiError::BadRequest("report schedule not found"))?;
+    require_report_domain(&c, &existing.0)?;
+    if existing.2 != b.version {
+        return Err(ApiError::Conflict("schedule changed; refresh and retry"));
+    }
+    if existing.1 == b.active {
+        return Err(ApiError::Conflict("schedule already has that status"));
+    }
+    let version=sqlx::query_scalar::<_,i64>("UPDATE report_schedules SET is_active=$1,version=version+1,next_run_at=CASE WHEN $1 THEN now() ELSE NULL END WHERE id=$2 AND company_id=$3 RETURNING version")
+        .bind(b.active).bind(id).bind(c.company_id).fetch_one(&mut *tx).await.map_err(database_error)?;
+    people::audit(
+        &mut tx,
+        &c,
+        id,
+        "report.schedule_status_changed",
+        json!({"active":b.active,"report_key":existing.0,"version":version}),
+    )
+    .await?;
+    tx.commit().await.map_err(database_error)?;
+    Ok(Json(json!({"id":id,"active":b.active,"version":version})))
+}
+
+#[cfg(test)]
+mod csv_tests {
+    use super::csv_cell;
+    #[test]
+    fn spreadsheet_formulas_are_neutralized_even_after_whitespace() {
+        assert_eq!(csv_cell("  =1+1"), "\"'  =1+1\"");
+        assert_eq!(csv_cell("\t@cmd"), "\"'\t@cmd\"");
+        assert_eq!(csv_cell("Rina, \"A\""), "\"Rina, \"\"A\"\"\"");
+    }
 }

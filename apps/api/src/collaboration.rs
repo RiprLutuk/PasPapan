@@ -15,6 +15,8 @@ pub struct CreateThread {
 pub struct PostMessage {
     body: String,
     file_id: Option<Uuid>,
+    #[serde(default)]
+    mention_ids: Vec<Uuid>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,7 +45,7 @@ pub async fn list(
     headers: axum::http::HeaderMap,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let context = context(&state, &headers, false).await?;
-    let rows=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('id',t.id,'title',t.title,'kind',t.kind,'project_id',t.project_id,'created_at',t.created_at,'members',COALESCE((SELECT jsonb_agg(jsonb_build_object('id',u.id,'full_name',u.full_name,'role',m.role)) FROM collaboration_thread_members m JOIN users u ON u.id=m.user_id WHERE m.thread_id=t.id),'[]'::jsonb),'messages',COALESCE((SELECT jsonb_agg(message ORDER BY created_at) FROM (SELECT jsonb_build_object('id',x.id,'body',x.body,'created_at',x.created_at,'author_name',u.full_name,'file_id',x.file_id) AS message,x.created_at FROM collaboration_messages x JOIN users u ON u.id=x.author_id WHERE x.thread_id=t.id ORDER BY x.created_at DESC LIMIT 80) latest),'[]'::jsonb)) FROM collaboration_threads t WHERE t.company_id=$1 AND t.archived_at IS NULL AND EXISTS(SELECT 1 FROM collaboration_thread_members access WHERE access.thread_id=t.id AND access.company_id=$1 AND access.user_id=$2) ORDER BY t.updated_at DESC LIMIT 100").bind(context.company_id).bind(context.user_id).fetch_all(&state.pool).await.map_err(database_error)?;
+    let rows=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('id',t.id,'title',t.title,'kind',t.kind,'project_id',t.project_id,'created_at',t.created_at,'members',COALESCE((SELECT jsonb_agg(jsonb_build_object('id',u.id,'full_name',u.full_name,'role',m.role)) FROM collaboration_thread_members m JOIN users u ON u.id=m.user_id WHERE m.thread_id=t.id),'[]'::jsonb),'messages',COALESCE((SELECT jsonb_agg(message ORDER BY created_at) FROM (SELECT jsonb_build_object('id',x.id,'body',x.body,'created_at',x.created_at,'author_name',u.full_name,'file_id',x.file_id,'mentions',COALESCE((SELECT jsonb_agg(jsonb_build_object('id',mu.id,'full_name',mu.full_name) ORDER BY mu.full_name) FROM collaboration_message_mentions mm JOIN users mu ON mu.id=mm.user_id WHERE mm.message_id=x.id),'[]'::jsonb)) AS message,x.created_at FROM collaboration_messages x JOIN users u ON u.id=x.author_id WHERE x.thread_id=t.id ORDER BY x.created_at DESC LIMIT 80) latest),'[]'::jsonb)) FROM collaboration_threads t WHERE t.company_id=$1 AND t.archived_at IS NULL AND EXISTS(SELECT 1 FROM collaboration_thread_members access WHERE access.thread_id=t.id AND access.company_id=$1 AND access.user_id=$2) ORDER BY t.updated_at DESC LIMIT 100").bind(context.company_id).bind(context.user_id).fetch_all(&state.pool).await.map_err(database_error)?;
     Ok(Json(rows))
 }
 pub async fn mine(
@@ -51,7 +53,7 @@ pub async fn mine(
     headers: axum::http::HeaderMap,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let context = authenticated_context(&state.pool, &headers).await?;
-    let rows=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('id',t.id,'title',t.title,'kind',t.kind,'updated_at',t.updated_at,'unread',m.last_read_at IS NULL OR t.updated_at>m.last_read_at,'messages',COALESCE((SELECT jsonb_agg(message ORDER BY created_at) FROM (SELECT jsonb_build_object('id',x.id,'body',x.body,'created_at',x.created_at,'author_name',u.full_name,'file_id',x.file_id) message,x.created_at FROM collaboration_messages x JOIN users u ON u.id=x.author_id WHERE x.thread_id=t.id ORDER BY x.created_at DESC LIMIT 50) latest),'[]'::jsonb)) FROM collaboration_thread_members m JOIN collaboration_threads t ON t.id=m.thread_id JOIN company_memberships cm ON cm.company_id=m.company_id AND cm.user_id=m.user_id WHERE m.company_id=$1 AND m.user_id=$2 AND cm.employment_status='active' AND t.archived_at IS NULL ORDER BY t.updated_at DESC LIMIT 100").bind(context.company_id).bind(context.user_id).fetch_all(&state.pool).await.map_err(database_error)?;
+    let rows=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('id',t.id,'title',t.title,'kind',t.kind,'updated_at',t.updated_at,'members',COALESCE((SELECT jsonb_agg(jsonb_build_object('id',u.id,'full_name',u.full_name) ORDER BY u.full_name) FROM collaboration_thread_members tm JOIN users u ON u.id=tm.user_id JOIN company_memberships cm2 ON cm2.company_id=tm.company_id AND cm2.user_id=tm.user_id WHERE tm.thread_id=t.id AND tm.company_id=t.company_id AND cm2.employment_status='active'),'[]'::jsonb),'unread',m.last_read_at IS NULL OR t.updated_at>m.last_read_at,'messages',COALESCE((SELECT jsonb_agg(message ORDER BY created_at) FROM (SELECT jsonb_build_object('id',x.id,'body',x.body,'created_at',x.created_at,'author_name',u.full_name,'file_id',x.file_id,'mentions',COALESCE((SELECT jsonb_agg(jsonb_build_object('id',mu.id,'full_name',mu.full_name) ORDER BY mu.full_name) FROM collaboration_message_mentions mm JOIN users mu ON mu.id=mm.user_id WHERE mm.message_id=x.id),'[]'::jsonb)) message,x.created_at FROM collaboration_messages x JOIN users u ON u.id=x.author_id WHERE x.thread_id=t.id ORDER BY x.created_at DESC LIMIT 50) latest),'[]'::jsonb)) FROM collaboration_thread_members m JOIN collaboration_threads t ON t.id=m.thread_id JOIN company_memberships cm ON cm.company_id=m.company_id AND cm.user_id=m.user_id WHERE m.company_id=$1 AND m.user_id=$2 AND cm.employment_status='active' AND t.archived_at IS NULL ORDER BY t.updated_at DESC LIMIT 100").bind(context.company_id).bind(context.user_id).fetch_all(&state.pool).await.map_err(database_error)?;
     Ok(Json(rows))
 }
 pub async fn mark_read(
@@ -145,8 +147,30 @@ pub async fn post_message(
             return Err(ApiError::BadRequest("attachment not found"));
         }
     }
+    if body.mention_ids.len() > 100 {
+        return Err(ApiError::BadRequest("too many mentions"));
+    }
+    let mut mentions = body.mention_ids.clone();
+    mentions.sort_unstable();
+    mentions.dedup();
+    mentions.retain(|user| *user != context.user_id);
+    for user in &mentions {
+        let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM collaboration_thread_members m JOIN company_memberships cm ON cm.company_id=m.company_id AND cm.user_id=m.user_id WHERE m.thread_id=$1 AND m.company_id=$2 AND m.user_id=$3 AND cm.employment_status='active')")
+            .bind(id).bind(context.company_id).bind(user).fetch_one(&mut *tx).await.map_err(database_error)?;
+        if !valid {
+            return Err(ApiError::BadRequest(
+                "mentioned user is not an active thread member",
+            ));
+        }
+    }
     let message = Uuid::now_v7();
     sqlx::query("INSERT INTO collaboration_messages(id,company_id,thread_id,author_id,body,file_id) VALUES($1,$2,$3,$4,$5,$6)").bind(message).bind(context.company_id).bind(id).bind(context.user_id).bind(body.body.trim()).bind(body.file_id).execute(&mut *tx).await.map_err(database_error)?;
+    for user in mentions {
+        sqlx::query("INSERT INTO collaboration_message_mentions(company_id,thread_id,message_id,user_id) VALUES($1,$2,$3,$4)")
+            .bind(context.company_id).bind(id).bind(message).bind(user).execute(&mut *tx).await.map_err(database_error)?;
+        sqlx::query("INSERT INTO notifications(id,company_id,user_id,title,body) VALUES($1,$2,$3,'Anda disebut dalam percakapan','Buka inbox kolaborasi untuk melihat pesan.')")
+            .bind(Uuid::now_v7()).bind(context.company_id).bind(user).execute(&mut *tx).await.map_err(database_error)?;
+    }
     sqlx::query("UPDATE collaboration_threads SET updated_at=now() WHERE id=$1 AND company_id=$2")
         .bind(id)
         .bind(context.company_id)
@@ -187,8 +211,30 @@ pub async fn post_my_message(
             return Err(ApiError::BadRequest("attachment not found"));
         }
     }
+    if body.mention_ids.len() > 100 {
+        return Err(ApiError::BadRequest("too many mentions"));
+    }
+    let mut mentions = body.mention_ids.clone();
+    mentions.sort_unstable();
+    mentions.dedup();
+    mentions.retain(|user| *user != context.user_id);
+    for user in &mentions {
+        let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM collaboration_thread_members m JOIN company_memberships cm ON cm.company_id=m.company_id AND cm.user_id=m.user_id WHERE m.thread_id=$1 AND m.company_id=$2 AND m.user_id=$3 AND cm.employment_status='active')")
+            .bind(id).bind(context.company_id).bind(user).fetch_one(&mut *tx).await.map_err(database_error)?;
+        if !valid {
+            return Err(ApiError::BadRequest(
+                "mentioned user is not an active thread member",
+            ));
+        }
+    }
     let message = Uuid::now_v7();
     sqlx::query("INSERT INTO collaboration_messages(id,company_id,thread_id,author_id,body,file_id) VALUES($1,$2,$3,$4,$5,$6)").bind(message).bind(context.company_id).bind(id).bind(context.user_id).bind(body.body.trim()).bind(body.file_id).execute(&mut *tx).await.map_err(database_error)?;
+    for user in mentions {
+        sqlx::query("INSERT INTO collaboration_message_mentions(company_id,thread_id,message_id,user_id) VALUES($1,$2,$3,$4)")
+            .bind(context.company_id).bind(id).bind(message).bind(user).execute(&mut *tx).await.map_err(database_error)?;
+        sqlx::query("INSERT INTO notifications(id,company_id,user_id,title,body) VALUES($1,$2,$3,'Anda disebut dalam percakapan','Buka inbox kolaborasi untuk melihat pesan.')")
+            .bind(Uuid::now_v7()).bind(context.company_id).bind(user).execute(&mut *tx).await.map_err(database_error)?;
+    }
     sqlx::query("UPDATE collaboration_threads SET updated_at=NOW() WHERE id=$1")
         .bind(id)
         .execute(&mut *tx)

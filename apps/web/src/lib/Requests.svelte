@@ -29,7 +29,7 @@
 		attachment_file_name?: string | null;
 		attachment_download_url?: string | null;
 		reason: string;
-		details?: { corrected_check_in?:string;corrected_check_out?:string;colleague_consented?:boolean };
+		details?: { corrected_check_in?:string;corrected_check_out?:string;crosses_midnight?:boolean;colleague_consented?:boolean;attendance_original?: {session_index:number;check_in_local:string|null;check_out_local:string|null;timezone:string}|null;attendance_snapshot?:unknown };
 		status: string;
 		full_name?: string;
 		decision_note?: string | null;
@@ -60,7 +60,17 @@
 	let colleagues = $state<Colleague[]>([]);
 	let leaveBalances = $state<LeaveBalance[]>([]), leaveTypeId = $state('');
 	let swapInvitations=$state<{id:string;full_name:string;date:string;reason:string}[]>([]);
-	let correctedIn=$state(''),correctedOut=$state('');
+	let correctedIn=$state(''),correctedOut=$state(''),attendanceSessionId=$state('');
+	type AttendanceSession={id:string;date:string;checked_in_at:string|null;checked_out_at:string|null};
+	let attendanceSessions=$state<AttendanceSession[]>([]),sessionsLoading=$state(false),sessionError=$state('');
+	$effect(()=>{
+		const date=starts_on, correction=kind==='attendance_correction';
+		attendanceSessionId='';attendanceSessions=[];sessionError='';
+		if(!correction||!/^\d{4}-\d{2}-\d{2}$/.test(date))return;
+		let active=true;sessionsLoading=true;
+		request<AttendanceSession[]>(`/v1/attendance/history?date=${date}`).then(rows=>{if(active)attendanceSessions=rows.filter(row=>row.date===date&&!row.id.startsWith('legacy:'));}).catch(()=>{if(active)sessionError='Sesi presensi gagal dimuat. Coba pilih tanggal lagi.';}).finally(()=>{if(active)sessionsLoading=false;});
+		return ()=>{active=false;sessionsLoading=false;};
+	});
 	let loading = $state(true), busy = $state(false), error = $state(''), notice = $state('');
 	let kind = $state(page.url.searchParams.get('kind') ?? 'leave'), starts_on = $state(page.url.searchParams.get('date') ?? ''), ends_on = $state(page.url.searchParams.get('date') ?? ''), reason = $state(''), minutes = $state<number | undefined>();
 	let amount = $state<number | undefined>(), targetUserId = $state('');
@@ -138,6 +148,7 @@
 	}
 
 	async function submit() {
+		if(kind==='attendance_correction'&&(sessionsLoading||sessionError||attendanceSessions.length>1&&!attendanceSessionId)){error='Pilih sesi presensi yang akan dikoreksi.';return;}
 		busy = true; error = ''; notice = '';
 		try {
 			await request('/v1/requests', {
@@ -153,6 +164,7 @@
 					leave_type_id: kind === 'leave' ? leaveTypeId || null : null,
 					corrected_check_in:kind==='attendance_correction'?correctedIn:null,
 					corrected_check_out:kind==='attendance_correction'?correctedOut:null,
+					attendance_session_id:kind==='attendance_correction'?attendanceSessionId||null:null,
 					reason
 				})
 			});
@@ -298,7 +310,7 @@
 					<label>{t('Mulai')}<input type="date" bind:value={starts_on} onchange={() => { if (starts_on && (!ends_on || ends_on < starts_on)) ends_on = starts_on; }} required /></label>
 					<label>{t('Selesai')}<input type="date" bind:value={ends_on} min={starts_on} max={['shift_swap','attendance_correction'].includes(kind)?starts_on:undefined} required /></label>
 				</div>
-				{#if kind==='attendance_correction'}<div class="date-fields"><label>{t('Jam masuk koreksi')}<input type="time" bind:value={correctedIn} required/></label><label>{t('Jam pulang koreksi')}<input type="time" bind:value={correctedOut} required/></label></div>{/if}
+				{#if kind==='attendance_correction'}{#if sessionsLoading}<p>Memuat sesi presensi…</p>{:else if sessionError}<p>{sessionError}</p>{:else if attendanceSessions.length>1}<label>Sesi presensi<select bind:value={attendanceSessionId} required><option value="">Pilih sesi</option>{#each attendanceSessions as item}<option value={item.id}>{item.checked_in_at ?? 'Belum masuk'} — {item.checked_out_at ?? 'Belum pulang'}</option>{/each}</select></label>{/if}<div class="date-fields"><label>{t('Jam masuk koreksi')}<input type="time" bind:value={correctedIn} required/></label><label>{t('Jam pulang koreksi')}<input type="time" bind:value={correctedOut} required/></label></div>{/if}
 				{#if kind === 'overtime'}
 					<label>{t('Durasi (menit)')}<input type="number" min="1" step="1" bind:value={minutes} required /></label>
 				{/if}
@@ -386,7 +398,10 @@
 					</p>
 					<p class="reason">{entry.reason}</p>
 					{#if !approvals&&entry.status==='approved'&&['cash_advance','reimbursement'].includes(entry.kind)}<RequestPayments id={entry.id} kind={entry.kind} owner={session.current?.user.id}/>{/if}
-					{#if entry.kind==='attendance_correction'&&entry.details?.corrected_check_in}<p class="date">{t('Koreksi')}: {entry.details.corrected_check_in} — {entry.details.corrected_check_out}</p>{/if}
+					{#if entry.kind==='attendance_correction'&&entry.details?.corrected_check_in}
+						{#if entry.details.attendance_original}<p class="date">Sesi {entry.details.attendance_original.session_index} sebelumnya: {entry.details.attendance_original.check_in_local ?? 'belum masuk'} — {entry.details.attendance_original.check_out_local ?? 'belum pulang'} ({entry.details.attendance_original.timezone})</p>{:else if entry.details.attendance_snapshot===null}<p class="date">Belum ada sesi saat pengajuan dibuat.</p>{/if}
+						<p class="date">{t('Koreksi')}: {entry.details.corrected_check_in} — {entry.details.corrected_check_out}{entry.details.crosses_midnight?' (hari berikutnya)':''}</p>
+					{/if}
 					{#if entry.kind==='shift_swap'}<p class="date">{t(entry.details?.colleague_consented?'Rekan sudah menyetujui':'Menunggu persetujuan rekan')}</p>{/if}
 					{#if entry.attachment_download_url}
 						<a class="attachment" href={entry.attachment_download_url} target="_blank" rel="noreferrer">

@@ -344,6 +344,7 @@
 			void refreshNotificationCount();
 		} catch(cause) {
 			if(cause instanceof ApiError&&cause.status===401){await endSession();}
+			else if(typeof navigator!=='undefined'&&!navigator.onLine&&page.url.pathname==='/app/scan'&&session&&sessionVerified){failureStatus=0;error='';}
 			else {failureStatus=cause instanceof ApiError&&cause.status>=500?cause.status:503;error=t('Sesi belum dapat diverifikasi. Periksa koneksi lalu coba lagi.');}
 		} finally {loading=false;}
 	}

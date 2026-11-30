@@ -194,31 +194,32 @@ pub async fn attendances(
         return Err(ApiError::BadRequest("invalid attendance month"));
     }
     let rows = sqlx::query_scalar::<_, Value>(
-        "SELECT jsonb_build_object(
-            'id', a.id,
-            'user_id', a.user_id,
-            'full_name', u.full_name,
-            'email', u.email,
-            'employee_code', ep.employee_code,
-            'date', a.attendance_date::text,
-            'checked_in_at', to_char(a.checked_in_at AT TIME ZONE c.timezone, 'HH24:MI'),
-            'checked_out_at', to_char(a.checked_out_at AT TIME ZONE c.timezone, 'HH24:MI'),
-            'location_name', CASE WHEN a.work_mode='wfh' THEN 'WFH' ELSE COALESCE(l.name, 'Lokasi kerja') END,
-            'status', CASE
-                WHEN a.checked_in_at IS NOT NULL AND a.checked_out_at IS NOT NULL THEN 'Lengkap'
-                WHEN a.checked_in_at IS NOT NULL THEN 'Sudah masuk'
-                ELSE 'Belum tercatat'
-            END
-        )
-        FROM attendances a
-        JOIN users u ON u.id = a.user_id
-        JOIN companies c ON c.id = a.company_id
-        LEFT JOIN employee_profiles ep ON ep.company_id = a.company_id AND ep.user_id = a.user_id
-        LEFT JOIN attendance_locations l ON l.company_id = a.company_id AND l.id = a.check_in_location_id
-        WHERE a.company_id = $1
-          AND ($2 = '' OR a.attendance_date::text LIKE ($2 || '%'))
-          AND ($5='' OR u.full_name ILIKE '%'||$5||'%' OR ep.employee_code ILIKE '%'||$5||'%')
-        ORDER BY a.attendance_date DESC, u.full_name ASC, a.id
+        "WITH entries AS (
+          SELECT a.id::text AS id,a.user_id,u.full_name,u.email,ep.employee_code,a.attendance_date::text AS date,
+            to_char(a.checked_in_at AT TIME ZONE COALESCE(a.attendance_timezone,c.timezone),'HH24:MI') AS checked_in_at,
+            to_char(a.checked_out_at AT TIME ZONE COALESCE(a.attendance_timezone,c.timezone),'HH24:MI') AS checked_out_at,
+            CASE WHEN a.work_mode='wfh' THEN 'WFH' ELSE COALESCE(loc.name,'Lokasi kerja') END AS location_name,
+            CASE WHEN legacy.source_record->>'status'='late' THEN 'Terlambat'
+                 WHEN a.checked_in_at IS NOT NULL AND a.checked_out_at IS NOT NULL THEN 'Lengkap'
+                 WHEN a.checked_in_at IS NOT NULL THEN 'Sudah masuk' ELSE 'Belum tercatat' END AS status,
+            legacy.source_record->>'note' AS legacy_note
+          FROM attendances a JOIN users u ON u.id=a.user_id JOIN companies c ON c.id=a.company_id
+          LEFT JOIN employee_profiles ep ON ep.company_id=a.company_id AND ep.user_id=a.user_id
+          LEFT JOIN attendance_locations loc ON loc.company_id=a.company_id AND loc.id=a.check_in_location_id
+          LEFT JOIN legacy_attendance_imports legacy ON legacy.company_id=a.company_id AND legacy.attendance_id=a.id
+          WHERE a.company_id=$1
+          UNION ALL
+          SELECT 'legacy:'||legacy.source_label||':'||legacy.source_company_id::text||':'||legacy.source_attendance_id,
+            legacy.user_id,u.full_name,u.email,ep.employee_code,legacy.source_record->>'date',NULL::text,NULL::text,
+            'Catatan migrasi',CASE legacy.source_record->>'status' WHEN 'sick' THEN 'Sakit' WHEN 'excused' THEN 'Izin' WHEN 'absent' THEN 'Tidak hadir' ELSE 'Perlu tinjauan' END,legacy.source_record->>'note'
+          FROM legacy_attendance_imports legacy JOIN users u ON u.id=legacy.user_id
+          LEFT JOIN employee_profiles ep ON ep.company_id=legacy.company_id AND ep.user_id=legacy.user_id
+          WHERE legacy.company_id=$1 AND legacy.attendance_id IS NULL
+        ) SELECT jsonb_build_object('id',id,'user_id',user_id,'full_name',full_name,'email',email,'employee_code',employee_code,
+            'date',date,'checked_in_at',checked_in_at,'checked_out_at',checked_out_at,'location_name',location_name,'status',status,'legacy_note',legacy_note)
+        FROM entries WHERE ($2='' OR date LIKE ($2||'%'))
+          AND ($5='' OR full_name ILIKE '%'||$5||'%' OR employee_code ILIKE '%'||$5||'%')
+        ORDER BY date DESC,full_name ASC,id
         LIMIT $3 OFFSET $4",
     )
     .bind(context.company_id)
@@ -366,9 +367,31 @@ pub async fn list_payrolls(
         .map_err(database_error)?
     };
 
+    // Historical payroll remains separate from actionable payroll records and bank exports.
+    let historical_records = sqlx::query_scalar::<_, Value>(
+        "SELECT jsonb_build_object(
+            'source_label', l.source_label, 'source_payroll_id', l.source_payroll_id,
+            'user_id', l.user_id, 'full_name', u.full_name,
+            'year', l.source_year, 'month', l.source_month, 'status', l.source_status,
+            'basic_salary', l.source_record->>'basic_salary',
+            'total_allowance', l.source_record->>'total_allowance',
+            'total_deduction', l.source_record->>'total_deduction',
+            'net_salary', l.source_record->>'net_salary'
+        ) FROM legacy_payroll_imports l JOIN users u ON u.id=l.user_id
+        WHERE l.company_id=$1 AND ($3 OR (l.user_id=$2 AND l.source_status IN ('published','paid')))
+        ORDER BY l.source_year DESC, l.source_month DESC, u.full_name, l.source_payroll_id",
+    )
+    .bind(context.company_id)
+    .bind(context.user_id)
+    .bind(is_admin)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(database_error)?;
+
     Ok(Json(json!({
         "periods": periods,
-        "records": records
+        "records": records,
+        "historical_records": historical_records
     })))
 }
 
@@ -490,6 +513,11 @@ pub async fn save_payroll(
         .map(|row| row.0)
         .unwrap_or_else(Uuid::now_v7);
     if previous.is_none() {
+        let overlaps: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM payroll_periods WHERE company_id=$1 AND period_start<=$3::date AND period_end>=$2::date)")
+            .bind(context.company_id).bind(period_start).bind(period_end).fetch_one(&mut *tx).await.map_err(database_error)?;
+        if overlaps {
+            return Err(ApiError::Conflict("payroll periods must not overlap"));
+        }
         sqlx::query("INSERT INTO payroll_periods(id,company_id,period_start,period_end,status) VALUES($1,$2,$3::date,$4::date,'draft')")
             .bind(period_id).bind(context.company_id).bind(period_start).bind(period_end).execute(&mut *tx).await.map_err(database_error)?;
     }
@@ -526,6 +554,13 @@ pub async fn save_payroll(
         sqlx::query("UPDATE payroll_records SET calculation=$4 WHERE company_id=$1 AND period_id=$2 AND user_id=$3").bind(context.company_id).bind(period_id).bind(target_user_id).bind(calculation).execute(&mut *tx).await.map_err(database_error)?;
     }
     if status == "published" {
+        let open_sessions: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM attendances WHERE company_id=$1 AND attendance_date BETWEEN $2::date AND $3::date AND checked_in_at IS NOT NULL AND checked_out_at IS NULL)")
+            .bind(context.company_id).bind(period_start).bind(period_end).fetch_one(&mut *tx).await.map_err(database_error)?;
+        if open_sessions {
+            return Err(ApiError::Conflict(
+                "cannot publish payroll while attendance sessions are open",
+            ));
+        }
         sqlx::query("UPDATE payroll_records r SET bank_account_snapshot=jsonb_build_object('bank_code',a.bank_code,'account_number',a.account_number,'account_name',a.account_name) FROM employee_payroll_accounts a WHERE r.company_id=$1 AND r.period_id=$2 AND a.company_id=r.company_id AND a.user_id=r.user_id").bind(context.company_id).bind(period_id).execute(&mut *tx).await.map_err(database_error)?;
         let count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM payroll_records WHERE company_id=$1 AND period_id=$2",
@@ -924,18 +959,53 @@ pub async fn events_stream(
     headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
     let context = authenticated_context(&state.pool, &headers).await?;
+    let requested_cursor = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|value| *value >= 0);
+    let current_cursor:i64=sqlx::query_scalar("SELECT COALESCE((SELECT last_sequence FROM collaboration_event_cursors WHERE company_id=$1),0)")
+        .bind(context.company_id).fetch_one(&state.pool).await.map_err(database_error)?;
+    let mut cursor = requested_cursor
+        .filter(|value| *value <= current_cursor)
+        .unwrap_or(current_cursor);
+    let mut collaboration_events = state.collaboration_events.subscribe();
     let stream = async_stream::stream! {
+        let mut pulse_interval = tokio::time::interval(Duration::from_secs(5));
         loop {
+            let should_pulse = tokio::select! {
+                _ = pulse_interval.tick() => true,
+                event = collaboration_events.recv() => {
+                    match event {
+                        Ok((company, _)) if company == context.company_id => false,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => false,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        _ => continue,
+                    }
+                }
+            };
             let current = match authenticated_context(&state.pool, &headers).await {
                 Ok(current) if current.user_id == context.user_id && current.company_id == context.company_id => current,
                 _ => break,
             };
-            let data = match event_pulse(&state, &current).await {
-                Ok(pulse) => format!("event: pulse\ndata: {pulse}\n\n"),
-                Err(_) => "event: pulse\ndata: {\"status\":\"temporary_unavailable\"}\n\n".to_owned(),
-            };
-            yield Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(data));
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            // Notifications are only wakeups; the ordered database log is authoritative.
+            // Re-check current room access, including on replay after a reconnect.
+            if let Ok(events)=sqlx::query_as::<_,(i64,bool)>("SELECT e.sequence,EXISTS(SELECT 1 FROM collaboration_thread_members m JOIN collaboration_threads t ON t.id=m.thread_id AND t.company_id=m.company_id WHERE m.company_id=e.company_id AND m.thread_id=e.thread_id AND m.user_id=$3 AND t.archived_at IS NULL) FROM collaboration_events e WHERE e.company_id=$1 AND e.sequence>$2 ORDER BY e.sequence LIMIT 256")
+                .bind(current.company_id).bind(cursor).bind(current.user_id).fetch_all(&state.pool).await {
+                for (sequence,allowed) in events {
+                    cursor=sequence;
+                    if allowed {
+                        yield Ok::<_,std::convert::Infallible>(axum::body::Bytes::from(format!("id: {sequence}\nevent: collaboration_changed\ndata: {{}}\n\n")));
+                    }
+                }
+            }
+            if should_pulse {
+                let data = match event_pulse(&state, &current).await {
+                    Ok(pulse) => format!("event: pulse\ndata: {pulse}\n\n"),
+                    Err(_) => "event: pulse\ndata: {\"status\":\"temporary_unavailable\"}\n\n".to_owned(),
+                };
+                yield Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(data));
+            }
         }
     };
     let mut response = axum::body::Body::from_stream(stream).into_response();

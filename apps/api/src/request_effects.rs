@@ -33,6 +33,7 @@ pub async fn prepare(
                 "correction requires a single work date and valid HH:MM times",
             ));
         }
+        people::lock_company(tx, context.company_id).await?;
         let historical: bool = sqlx::query_scalar(
             "SELECT $2::date <= (now() AT TIME ZONE timezone)::date FROM companies WHERE id=$1",
         )
@@ -57,7 +58,49 @@ pub async fn prepare(
                 "attendance correction is locked because payroll for this date is published; create a payroll adjustment instead",
             ));
         }
-        details = json!({"corrected_check_in":starts,"corrected_check_out":ends,"crosses_midnight":ends <= starts});
+        sqlx::query("SELECT user_id FROM company_memberships WHERE company_id=$1 AND user_id=$2 FOR NO KEY UPDATE")
+            .bind(context.company_id).bind(context.user_id).execute(&mut **tx).await.map_err(database_error)?;
+        let selected = request
+            .attendance_session_id
+            .as_deref()
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|_| ApiError::BadRequest("invalid attendance session"))?;
+        let sessions: Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('id',id,'checked_in_at',checked_in_at,'checked_out_at',checked_out_at,'attendance_timezone',attendance_timezone) FROM attendances WHERE company_id=$1 AND user_id=$2 AND attendance_date=$3::date ORDER BY session_index FOR UPDATE")
+            .bind(context.company_id).bind(context.user_id).bind(&request.starts_on).fetch_all(&mut **tx).await.map_err(database_error)?;
+        let snapshot = match selected {
+            Some(id) => sessions
+                .iter()
+                .find(|s| s["id"].as_str() == Some(id.to_string().as_str()))
+                .cloned()
+                .ok_or(ApiError::BadRequest("attendance session not found"))?,
+            None if sessions.len() > 1 => {
+                return Err(ApiError::BadRequest("select an attendance session"));
+            }
+            None => sessions.first().cloned().unwrap_or(Value::Null),
+        };
+        let original: Option<Value> = if let Some(id) = snapshot["id"]
+            .as_str()
+            .and_then(|v| Uuid::parse_str(v).ok())
+        {
+            sqlx::query_scalar("SELECT jsonb_build_object('session_index',a.session_index,'check_in_local',to_char(a.checked_in_at AT TIME ZONE COALESCE(a.attendance_timezone,c.timezone),'YYYY-MM-DD HH24:MI:SS'),'check_out_local',to_char(a.checked_out_at AT TIME ZONE COALESCE(a.attendance_timezone,c.timezone),'YYYY-MM-DD HH24:MI:SS'),'timezone',COALESCE(a.attendance_timezone,c.timezone)) FROM attendances a JOIN companies c ON c.id=a.company_id WHERE a.id=$1 AND a.company_id=$2 AND a.user_id=$3")
+                .bind(id).bind(context.company_id).bind(context.user_id).fetch_optional(&mut **tx).await.map_err(database_error)?
+        } else {
+            None
+        };
+        let correction_timezone: String =
+            sqlx::query_scalar("SELECT COALESCE($2,timezone) FROM companies WHERE id=$1")
+                .bind(context.company_id)
+                .bind(original.as_ref().and_then(|v| v["timezone"].as_str()))
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(database_error)?;
+        details = json!({"corrected_check_in":starts,"corrected_check_out":ends,"crosses_midnight":ends <= starts,"attendance_snapshot":snapshot,"attendance_original":original,"correction_timezone":correction_timezone});
+    }
+    if request.kind != "attendance_correction" && request.attendance_session_id.is_some() {
+        return Err(ApiError::BadRequest(
+            "attendance session is only valid for corrections",
+        ));
     }
     if request.kind == "shift_swap" {
         if request.starts_on != request.ends_on {
@@ -119,8 +162,57 @@ pub async fn apply(
             .ok_or(ApiError::BadRequest(
                 "correction details are missing; resubmit request",
             ))?;
-        sqlx::query("INSERT INTO attendances(id,company_id,user_id,attendance_date,checked_in_at,checked_out_at) SELECT $1,id,$2,$3::date,($3::date+$4::time) AT TIME ZONE timezone,($3::date+$5::time+CASE WHEN $6::boolean THEN interval '1 day' ELSE interval '0 day' END) AT TIME ZONE timezone FROM companies WHERE id=$7 ON CONFLICT(company_id,user_id,attendance_date,session_index) DO UPDATE SET checked_in_at=EXCLUDED.checked_in_at,checked_out_at=EXCLUDED.checked_out_at,updated_at=now()")
-            .bind(Uuid::now_v7()).bind(user).bind(&date).bind(starts).bind(ends).bind(details["crosses_midnight"].as_bool().unwrap_or(false)).bind(context.company_id).execute(&mut **tx).await.map_err(database_error)?;
+        sqlx::query("SELECT user_id FROM company_memberships WHERE company_id=$1 AND user_id=$2 FOR NO KEY UPDATE")
+            .bind(context.company_id).bind(user).execute(&mut **tx).await.map_err(database_error)?;
+        let sessions: Vec<(Uuid,Option<String>,Value)> = sqlx::query_as("SELECT id,attendance_timezone,jsonb_build_object('id',id,'checked_in_at',checked_in_at,'checked_out_at',checked_out_at,'attendance_timezone',attendance_timezone) FROM attendances WHERE company_id=$1 AND user_id=$2 AND attendance_date=$3::date FOR UPDATE")
+            .bind(context.company_id).bind(user).bind(&date).fetch_all(&mut **tx).await.map_err(database_error)?;
+        let selected =
+            if let Some(snapshot) = details.get("attendance_snapshot") {
+                if snapshot.is_null() {
+                    if !sessions.is_empty() {
+                        return Err(ApiError::Conflict(
+                            "attendance changed; submit a new correction",
+                        ));
+                    }
+                    None
+                } else {
+                    Some(sessions.iter().find(|row| &row.2 == snapshot).ok_or(
+                        ApiError::Conflict("attendance changed; submit a new correction"),
+                    )?)
+                }
+            } else {
+                if sessions.len() > 1 {
+                    return Err(ApiError::Conflict(
+                        "select an attendance session in a new correction",
+                    ));
+                }
+                sessions.first()
+            };
+        let timezone: String =
+            sqlx::query_scalar("SELECT COALESCE($2,timezone) FROM companies WHERE id=$1")
+                .bind(context.company_id)
+                .bind(
+                    details["correction_timezone"]
+                        .as_str()
+                        .or_else(|| selected.and_then(|row| row.1.as_deref())),
+                )
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(database_error)?;
+        let conflict: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM attendances a WHERE a.company_id=$1 AND a.user_id=$2 AND a.checked_in_at IS NOT NULL AND ($8::uuid IS NULL OR a.id<>$8) AND tstzrange(a.checked_in_at,a.checked_out_at,'[)') && tstzrange(($3::date+$4::time) AT TIME ZONE $7,($3::date+$5::time+CASE WHEN $6::boolean THEN interval '1 day' ELSE interval '0 day' END) AT TIME ZONE $7,'[)'))")
+            .bind(context.company_id).bind(user).bind(&date).bind(starts).bind(ends).bind(details["crosses_midnight"].as_bool().unwrap_or(false)).bind(&timezone).bind(selected.map(|row|row.0)).fetch_one(&mut **tx).await.map_err(database_error)?;
+        if conflict {
+            return Err(ApiError::Conflict(
+                "corrected attendance overlaps another session",
+            ));
+        }
+        if let Some((session, _, _)) = selected {
+            sqlx::query("UPDATE attendances SET checked_in_at=($2::date+$3::time) AT TIME ZONE $6,checked_out_at=($2::date+$4::time+CASE WHEN $5::boolean THEN interval '1 day' ELSE interval '0 day' END) AT TIME ZONE $6,attendance_timezone=COALESCE(attendance_timezone,$6),updated_at=now() WHERE id=$1")
+                .bind(session).bind(&date).bind(starts).bind(ends).bind(details["crosses_midnight"].as_bool().unwrap_or(false)).bind(&timezone).execute(&mut **tx).await.map_err(database_error)?;
+        } else {
+            sqlx::query("INSERT INTO attendances(id,company_id,user_id,attendance_date,checked_in_at,checked_out_at,attendance_timezone) VALUES($1,$2,$3,$4::date,($4::date+$5::time) AT TIME ZONE $8,($4::date+$6::time+CASE WHEN $7::boolean THEN interval '1 day' ELSE interval '0 day' END) AT TIME ZONE $8,$8)")
+                .bind(Uuid::now_v7()).bind(context.company_id).bind(user).bind(&date).bind(starts).bind(ends).bind(details["crosses_midnight"].as_bool().unwrap_or(false)).bind(&timezone).execute(&mut **tx).await.map_err(database_error)?;
+        }
     }
     if kind == "shift_swap" {
         if details["colleague_consented"] != true {

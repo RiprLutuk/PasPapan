@@ -24,11 +24,16 @@ Workflow aplikasi pada matriks ini sudah mempunyai implementasi BE dan FE. Integ
 
 - Akun memilih tenant secara eksplisit; perpindahan tenant mematikan token sesi lama, termasuk uji isolasi dan pembatasan autentikasi.
 - Koreksi disetujui mengubah catatan presensi; tukar shift memerlukan consent rekan dan memperbarui dua penugasan secara atomik.
+- Koreksi memilih sesi presensi secara eksplisit bila ada beberapa sesi, mempertahankan zona waktunya, dan menolak interval yang bertabrakan dengan sesi lain. Persetujuan menolak bila sesi berubah sejak pengajuan; pengajuan lama tanpa snapshot memerlukan pengajuan ulang bila sesinya ambigu.
 - WFH harus disetujui untuk tanggal perusahaan saat ini. GPS tetap disimpan, sedangkan mode kantor memakai QR aktif dan radius lokasi.
 - Kalender cuti menghitung hari kerja/libur dan menyimpan snapshot hari terpakai. Perubahan kalender tidak mengubah pemakaian pengajuan lama.
+- Pengajuan cuti atau WFH yang masih menunggu atau sudah disetujui tidak boleh bertabrakan tanggalnya untuk karyawan yang sama, termasuk antarjenis cuti. Pengajuan ditolak atau dibatalkan tidak mengunci tanggal.
+- Saldo cuti memakai tahun lokal perusahaan. Penurunan kuota bawaan ditolak bila kuota baru lebih kecil daripada reservasi tahun berjalan atau mendatang bagi karyawan tanpa kuota khusus; kuota khusus tetap diperiksa terpisah.
 - Pencairan/cicilan menolak pengajuan belum disetujui, pencatatan sendiri, referensi duplikat dan nominal di atas sisa yang sah.
 - Template dokumen membatasi variabel, mengisi data tenant yang tepat dan mempertahankan snapshot setelah template diedit. PDF browser diuji dengan font lokal; teks HTML tidak dieksekusi.
 - Payroll menguji batas tarif efektif/progresif, prorata, THR, penghasilan tidak kena pajak, kategori yang tidak lengkap, snapshot berversi, dan rekening ekspor yang tidak berubah sesudah publikasi.
+- Periode payroll baru tidak boleh bertabrakan dalam satu perusahaan. THR dan komponen tambahan dimasukkan ke periode terkait; model saat ini belum menyediakan jenis payroll tambahan dengan periode yang sama. Periode lama tidak diubah otomatis.
+- Publikasi payroll ditolak selama ada sesi presensi yang masih terbuka dalam periodenya. Check-in dan check-out untuk tanggal yang sudah dikunci payroll ditolak; kasus lama yang sudah terlanjur terkunci perlu ditangani melalui penyesuaian payroll.
 - Verifikasi provider diuji dengan receipt lokal bertanda tangan dan penolakan receipt palsu, salah tenant/hash, atau dipakai ulang. Tes protokol tidak menggantikan pengujian sertifikasi vendor.
 
 ## Menjalankan lokal
@@ -65,9 +70,97 @@ Data generik lama tidak dihapus. Konversi data domain perlu mapping eksplisit; j
 - Panel integrasi diuji pada viewport 390 px: simpan/edit berhasil, kredensial tidak diisi kembali, font lokal aktif dan tidak ada overflow. Dua tes preflight migrasi juga lulus; sumber legacy hanya dibaca.
 - Browser: edit/simpan rincian payroll berbasis aturan, panel pengaturan bank dan tarif, serta log/impor presensi diuji pada viewport 390 px tanpa overflow. Kanvas desktop pada viewport 1440 px mengisi area konten 1208 px. Font lokal terdeteksi aktif.
 - PDF HR: dokumen satu halaman berhasil dihasilkan melalui browser dengan font lokal; placeholder dalam nilai data dan teks HTML tidak dieksekusi sebagai template/kode.
-- Workspace finance: accounting balance summary, period close/reconciliation, commercial approval/PDF, POS tax/discount/refund/receipt PDF, dan scheduled CSV/PDF attachment telah diuji melalui type-check, Rust test, dan Clippy. Pengujian database end-to-end tetap harus memakai database lokal, bukan production.
-- Collaboration: inbox per pengguna, penanda baca, attachment privat, SSE pulse refresh, serta jadwal/join meeting tersedia. SSE saat ini reconnect-based pulse, belum broker broadcast/WebSocket.
-- Offline: credential perangkat berumur 30 hari, cursor idempoten atomik, respons konflik refresh-then-reapply, serta antrean media tersedia di API. Aplikasi web belum mengantre mutasi saat benar-benar offline.
+- Workspace finance: accounting balance summary, period close/reconciliation, commercial approval/PDF, POS tax/discount/refund/receipt PDF, pencatatan pergerakan stok dan audit, serta scheduled CSV/PDF attachment telah diuji melalui type-check, Rust test, dan Clippy. Pengujian database end-to-end tetap harus memakai database lokal, bukan production.
+- Collaboration: inbox per pengguna, penanda baca, attachment privat, penyebutan anggota aktif dengan notifikasi privat, sinyal SSE lintas instance melalui PostgreSQL, serta jadwal/join meeting tersedia. Sinyal tersimpan berurutan per tenant selama tujuh hari dan dibaca ulang dengan Last-Event-ID; reconnect juga memuat ulang inbox bila riwayat sinyal sudah melewati retensi. Sinyal tidak membawa isi pesan dan hanya dikirim kepada anggota ruang aktif.
+- Offline: credential perangkat berumur 30 hari, pencabutan permanen per kunci perangkat, cursor idempoten atomik, respons konflik refresh-then-reapply, serta antrean media tersedia di API. Mutasi generik hanya dicatat (`applied: false`) dan belum menerapkan perubahan domain. Halaman scan yang sudah terbuka dapat menyimpan bukti QR di IndexedDB dan menyinkronkannya ketika online; browser harus disiapkan sebelumnya. Navigasi ulang ke halaman scan saat offline membuka shell publik yang dapat menyimpan bukti untuk perangkat yang sudah disiapkan; tidak menyimpan HTML sesi atau respons API privat. Pemindai kamera bergantung pada BarcodeDetector browser; tersedia input token manual.
 - Anti-fraud: akurasi GPS/kecepatan/impossible travel dapat dikonfigurasi, memberi alert reviewer dan menerapkan retensi untuk event yang telah direview. Attestation Android/iOS nyata belum diklaim karena masih membutuhkan aplikasi terdaftar dan kredensial provider.
 
 Tarif pajak/BPJS, format bank dan kredensial vendor tetap menjadi konfigurasi perusahaan. Tidak ada tarif mock atau verifikasi client yang otomatis dianggap sah untuk produksi.
+
+Stok POS lama diberi saldo awal saat migrasi skema; transaksi sebelumnya tidak direka ulang sebagai riwayat pergerakan. Penjualan, retur, dan penyesuaian stok mencatat perubahan secara atomik. Penyesuaian memerlukan alasan, memeriksa saldo yang dilihat pengguna, dan memakai kunci idempoten agar retry tidak menggandakan perubahan.
+
+Checkout POS memakai kunci idempoten untuk mencegah penjualan ganda setelah respons hilang.
+Kasir menyimpan transaksi tertunda di sessionStorage tab, terikat akun dan perusahaan, dan
+dapat mengirim ulang permintaan yang sama. Penyimpanan tab bukan antrean offline presensi.
+
+QR lokasi baru menyimpan hash dan snapshot geofence sementara sebagai bukti masa berlaku;
+worker menghapus bukti 72 jam setelah kedaluwarsa. Jam perangkat tetap merupakan klaim, bukan
+bukti terpercaya atau izin otomatis untuk presensi offline.
+
+API bukti presensi offline memeriksa kredensial perangkat, pengulangan, QR, waktu yang diklaim,
+dan radius lokasi. Bukti yang lolos hanya menunggu tinjauan; belum mencatat presensi. Reviewer presensi dapat menerima atau menolak dengan catatan. Penerimaan memeriksa tabrakan sesi dan payroll terkunci sebelum mencatat presensi; antrean browser berlaku untuk halaman scan yang sudah terbuka dan perangkat yang sudah disiapkan.
+
+Katalog POS mendukung perubahan SKU, nama, harga, dan status aktif dengan versi untuk mencegah
+timpa edit. Kasir mengirim harga yang ditampilkan; server menolak checkout bila harga berubah.
+Receipt lama tetap memakai snapshot harga dan nama saat transaksi. Klien API lama yang tidak
+mengirim harga harapan masih memakai harga server terkini.
+
+CSV presensi menggunakan skema kehadiran Rust, menyertakan catatan historis status-only, dan
+menggunakan waktu lokal sesuai snapshot zona kehadiran. CSV langsung dan terjadwal menetralkan
+teks yang berpotensi menjadi formula spreadsheet. Laporan presensi terjadwal menggunakan
+kolom dan sumber yang sama dengan unduhan, termasuk catatan historis tanpa check-in;
+PDF presensi juga menyertakan catatan tersebut. CSV POS menyertakan status dan nilai sen
+per transaksi, termasuk retur; akses memerlukan izin laporan dan POS. Laporan POS PDF dan jadwal CSV/PDF tersedia; unduhan CSV memuat maksimal 10.000 baris,
+CSV terjadwal dan PDF maksimal 1.000 baris. PDF dan receipt berlanjut ke halaman berikutnya sehingga baris yang diambil tidak terpotong pada halaman pertama. Worker memeriksa kembali
+status jadwal dan izin laporan pembuatnya sebelum pengiriman semua jenis laporan; POS juga memerlukan izin POS. Jadwal dapat dijeda atau diaktifkan kembali; aktivasi mengantre laporan segera.
+
+Semua laporan mendeteksi jika batas baris terlampaui. Nama file diberi akhiran `-partial`,
+PDF menampilkan peringatan, aplikasi memberi tahu pengguna, dan email terjadwal menjelaskan
+bahwa lampirannya tidak lengkap. Ini belum menyediakan ekspor seluruh data secara streaming.
+
+PDF menyertakan font Noto Sans dan pemetaan Unicode sehingga teks Latin beraksen dapat
+dicetak dan disalin. Cakupan font dan pembentukan aksara kompleks tetap terbatas; karakter
+yang tidak tersedia di font tidak dijanjikan tampil dengan benar. Lisensi font disertakan
+di `crates/adapters/assets/NotoSans-LICENSE.txt`.
+
+Akses pusat laporan memerlukan `admin.reports.view` dan izin domain yang sesuai untuk setiap
+jenis: `admin.attendances.view`, `admin.payroll.view`, `requests.approvals.company`,
+`admin.accounting.view`, atau `admin.pos.manage`. Ini berlaku untuk unduhan, jadwal, dan
+pengiriman worker; pengguna dengan izin laporan saja perlu diberi izin domain yang relevan.
+
+Laporan keuangan hanya menjumlahkan jurnal posted. Rekonsiliasi hanya menerima akun tenant
+sendiri dan menjaga hasil pengurangan tetap dalam rentang integer. Periode akuntansi baru
+tidak boleh saling tumpang tindih; penutupan periode diserialkan dengan pembuatan jurnal dan
+dokumen komersial. Pembayaran komersial tidak boleh melebihi sisa invoice/tagihan dan jurnal
+pembayaran memakai tanggal pembayaran, bukan tanggal invoice.
+
+Saldo laporan dan rekonsiliasi juga menyediakan nilai sen sebagai string `*_exact` agar
+browser dapat menampilkan nominal besar tanpa pembulatan integer JavaScript. Field numerik
+lama tetap tersedia untuk klien yang sudah ada.
+
+Rekap payroll menyertakan status periode pada unduhan dan laporan terjadwal dalam CSV/PDF.
+Periode draft tetap terlihat bagi pengguna berwenang dan harus dibaca sebagai angka sementara.
+
+Jurnal POS bersifat opt-in: perusahaan memilih akun aset untuk setiap metode pembayaran yang
+digunakan, akun pendapatan, dan akun kewajiban pajak bila diperlukan. Penjualan dan jurnal
+dibuat dalam transaksi database yang sama; retur membalik jurnal asal meskipun pengaturan
+berubah. Periode tertutup menolak pencatatan dan retur yang memerlukan jurnal. Penjualan
+sebelum fitur diaktifkan dan penjualan bernilai nol tidak dibuatkan jurnal otomatis. Fitur ini
+belum menghitung harga pokok penjualan atau nilai persediaan dan bukan rekonstruksi jurnal lama.
+
+Migrasi `0068` dan `0069` menerapkan foreign key lintas tenant untuk data baru dengan
+`NOT VALID`: baris historis yang sudah ada tetap perlu diaudit sebelum constraint divalidasi.
+Jangan hapus atau mengubah data historis otomatis bila pemeriksaan menemukan konflik.
+
+Pemeriksaan baca-saja sebelum memvalidasi foreign key baru (jalankan pada database rewrite,
+bukan database Laravel):
+
+```sql
+SELECT 'reconciliation_account' AS check_name, count(*) AS conflicts
+FROM accounting_reconciliations r
+LEFT JOIN accounting_accounts a ON a.id=r.account_id AND a.company_id=r.company_id
+WHERE a.id IS NULL
+UNION ALL
+SELECT 'document_customer', count(*)
+FROM commercial_documents d
+LEFT JOIN commercial_customers c ON c.id=d.counterparty_id AND c.company_id=d.company_id
+WHERE d.counterparty_id IS NOT NULL AND c.id IS NULL
+UNION ALL
+SELECT 'payment_document', count(*)
+FROM commercial_payments p
+LEFT JOIN commercial_documents d ON d.id=p.document_id AND d.company_id=p.company_id
+WHERE d.id IS NULL;
+```
+
+Tinjau setiap konflik sebelum menjalankan `VALIDATE CONSTRAINT`; migrasi tidak memperbaiki
+atau menghapus baris yang sudah ada.

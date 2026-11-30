@@ -16,6 +16,8 @@ yarn-error.log
 *.sh
 !scripts/collect-review-evidence.sh
 !scripts/podman-machine.sh
+!scripts/test-legacy-attendance.sh
+!scripts/test-legacy-users.sh
 *.zip
 *.sql
 !apps/api/migrations/*.sql
@@ -26,3 +28,5 @@ yarn-error.log
 /var/
 /apps/api/var/
 /.wrangler/
+
+!scripts/test-legacy-payroll.sh

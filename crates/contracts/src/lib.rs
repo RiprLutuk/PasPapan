@@ -168,6 +168,7 @@ pub struct CreateRequestRequest {
     pub leave_type_id: Option<String>,
     pub corrected_check_in: Option<String>,
     pub corrected_check_out: Option<String>,
+    pub attendance_session_id: Option<String>,
     pub reason: String,
 }
 

@@ -18,6 +18,8 @@
 		checked_in_at?: string | null;
 		checked_out_at?: string | null;
 		checkout_next_day?: boolean;
+		legacy_status?: 'present' | 'late' | 'excused' | 'sick' | 'absent' | null;
+		legacy_note?: string | null;
 		title?: string;
 		body?: string;
 		read?: boolean;
@@ -45,6 +47,15 @@
 	let notificationFilter = $state<'all' | 'unread'>('all');
 	let selectedMonth = $state(todayKey.slice(0, 7));
 	let selectedHistoryId = $state('');
+	let loadSequence = 0;
+
+	function attendanceLabel(record: Item) {
+		if (record.legacy_status === 'sick') return t('Sakit');
+		if (record.legacy_status === 'excused') return t('Izin');
+		if (record.legacy_status === 'absent') return t('Tidak hadir');
+		if (record.legacy_status === 'late') return t('Terlambat');
+		return record.checked_in_at && record.checked_out_at ? t('Lengkap') : t('Masuk');
+	}
 
 	let visibleItems = $derived.by(() => {
 		if (mode === 'history') return items.filter((item) => item.date?.startsWith(selectedMonth));
@@ -89,6 +100,7 @@
 		if (!year || !month) return;
 		const d = new Date(Date.UTC(year, month - 2, 1));
 		selectedMonth = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+		void load();
 	}
 
 	function nextMonth() {
@@ -96,20 +108,25 @@
 		if (!year || !month) return;
 		const d = new Date(Date.UTC(year, month, 1));
 		selectedMonth = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+		void load();
 	}
 
 	async function load() {
+		const sequence = ++loadSequence;
 		loading = true; error = ''; actionError = ''; dataReady = false;
 		try {
-			items = await request<Item[]>(paths[mode]);
+			const path = mode === 'history' ? `${paths.history}?month=${encodeURIComponent(selectedMonth)}` : paths[mode];
+			const fresh = await request<Item[]>(path);
+			if (sequence !== loadSequence) return;
+			items = fresh;
 			dataReady = true;
 			if (mode === 'history') {
 				const monthItems = items.filter((item) => item.date?.startsWith(selectedMonth));
 				selectedHistoryId = monthItems[0]?.id ?? '';
 			}
 		}
-		catch (e) { error = e instanceof Error ? e.message : t('Gagal memuat data.'); }
-		finally { loading = false; }
+		catch (e) { if (sequence === loadSequence) error = e instanceof Error ? e.message : t('Gagal memuat data.'); }
+		finally { if (sequence === loadSequence) loading = false; }
 	}
 
 	$effect(() => {
@@ -171,7 +188,7 @@
 		{#if dataReady}
 			<div class="header-meta">
 				{#if mode === 'history'}
-					<span class="meta-pill">{visibleItems.length} {t('hadir')}</span>
+					<span class="meta-pill">{visibleItems.length} {t('catatan')}</span>
 					<span class="meta-pill strong">{completeMonthCount} {t('lengkap')}</span>
 				{:else if mode === 'schedule'}
 					<span class="meta-pill strong">{visibleItems.length} {t('shift')}</span>
@@ -203,7 +220,7 @@
 					</button>
 				</div>
 				<div class="calendar-legend">
-					<span><i></i>{t('Hadir')}</span>
+					<span><i></i>{t('Tercatat')}</span>
 					<span><b></b>{t('Hari ini')}</span>
 				</div>
 			</div>
@@ -236,9 +253,13 @@
 				<div class="selected-strip">
 					<span class="selected-date">{formatDate(selected?.date ?? '', { weekday: 'short', day: 'numeric', month: 'short' })}</span>
 					<div class="selected-times">
-						<span>{t('Masuk')} <strong>{selected?.checked_in_at ?? '—:—'}</strong></span>
-						<span class="sep">·</span>
-						<span>{t('Pulang')} <strong>{selected?.checked_out_at ?? '—:—'}</strong></span>
+						{#if selected && !selected.checked_in_at && selected.legacy_status}
+							<strong>{attendanceLabel(selected)}</strong>
+						{:else}
+							<span>{t('Masuk')} <strong>{selected?.checked_in_at ?? '—:—'}</strong></span>
+							<span class="sep">·</span>
+							<span>{t('Pulang')} <strong>{selected?.checked_out_at ?? '—:—'}</strong></span>
+						{/if}
 					</div>
 				</div>
 			{/if}
@@ -268,14 +289,17 @@
 							<div class="record-top">
 								<strong>{formatDate(record.date ?? '', { weekday: 'long' })}</strong>
 								<span class="mini-tag" class:done={Boolean(record.checked_in_at && record.checked_out_at)}>
-									{record.checked_in_at && record.checked_out_at ? t('Lengkap') : t('Masuk')}
+									{attendanceLabel(record)}
 								</span>
 							</div>
-							<p>
-								<span>{t('Masuk')} {record.checked_in_at ?? '—:—'}</span>
-								<Icon name="arrow" size={12} />
-								<span>{t('Pulang')} {record.checked_out_at ?? '—:—'}{#if record.checkout_next_day} (+1 {t('hari')}){/if}</span>
-							</p>
+							{#if record.checked_in_at || !record.legacy_status}
+								<p>
+									<span>{t('Masuk')} {record.checked_in_at ?? '—:—'}</span>
+									<Icon name="arrow" size={12} />
+									<span>{t('Pulang')} {record.checked_out_at ?? '—:—'}{#if record.checkout_next_day} (+1 {t('hari')}){/if}</span>
+								</p>
+							{/if}
+							{#if record.legacy_note}<p>{record.legacy_note}</p>{/if}
 						</div>
 					</button>
 				{/each}

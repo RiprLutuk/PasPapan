@@ -39,14 +39,137 @@ try {
 	const employee = (await call('/v1/admin/employees', admin.cookie, { full_name: 'Operations Employee', email, password: 'operations-test-password-123', employee_code: 'OPS-EMP', manager_user_id: admin.id }, 201)).body;
 	userIds.push(employee.id);
 	const worker = await call('/v1/auth/login', '', { email, password: 'operations-test-password-123' });
+	sql(`INSERT INTO legacy_attendance_imports(company_id,source_label,source_company_id,source_attendance_id,source_user_id,user_id,source_timezone,source_record) VALUES ('${admin.company}','fixture',1,'sick-1','legacy-user','${employee.id}','Asia/Jakarta',jsonb_build_object('date','2026-02-03','status','sick','note','Sick leave fixture'))`);
+	sql(`INSERT INTO legacy_payroll_imports(company_id,source_label,source_company_id,source_payroll_id,source_user_id,user_id,source_year,source_month,source_status,source_record) VALUES ('${admin.company}','fixture',1,'published','legacy-user','${employee.id}',2025,1,'published','{"net_salary":"1234567890123.45"}'),('${admin.company}','fixture',1,'draft','legacy-user','${employee.id}',2025,2,'draft','{"net_salary":"1.00"}')`);
+	const historicalEmployee=(await call('/v1/payrolls?mine=true',worker.cookie)).body.historical_records;
+	assert.equal(historicalEmployee.length,1);
+	assert.equal(historicalEmployee[0].net_salary,'1234567890123.45');
+	assert.equal((await call('/v1/payrolls',admin.cookie)).body.historical_records.length,2);
+	assert.equal((await call('/v1/payrolls?mine=true',admin.cookie)).body.historical_records.length,0);
+	assert.equal((await call('/v1/payrolls',foreign.cookie)).body.historical_records.length,0);
+	const importedHistory=(await call('/v1/attendance/history',worker.cookie)).body;
+	assert(importedHistory.some((entry:any)=>entry.date==='2026-02-03'&&entry.legacy_status==='sick'&&entry.legacy_note==='Sick leave fixture'&&entry.checked_in_at===null));
+	assert((await call('/v1/attendance/history?month=2026-02',worker.cookie)).body.some((entry:any)=>entry.legacy_status==='sick'));
+	assert(!(await call('/v1/attendance/history?month=2026-03',worker.cookie)).body.some((entry:any)=>entry.legacy_status==='sick'));
+	await call('/v1/attendance/history?month=+001-01',worker.cookie,undefined,400);
+	const adminHistory=(await call('/v1/admin/attendances?month=2026-02',admin.cookie)).body;
+	assert(adminHistory.some((entry:any)=>entry.date==='2026-02-03'&&entry.status==='Sakit'&&entry.legacy_note==='Sick leave fixture'&&entry.user_id===employee.id));
+	assert(!(await call('/v1/attendance/history',foreign.cookie)).body.some((entry:any)=>entry.date==='2026-02-03'));
+	sql(`UPDATE legacy_attendance_imports SET source_record=jsonb_set(source_record,'{note}',to_jsonb('  =HYPERLINK("x")'::text)) WHERE company_id='${admin.company}' AND source_attendance_id='sick-1'`);
+	const reportHeaders=(cookie:string)=>({cookie,...(process.env.API_INTERNAL_KEY?{'x-paspapan-service-key':process.env.API_INTERNAL_KEY}:{})});
+	const report=await fetch(base+'/v1/reports/attendance.csv',{headers:reportHeaders(admin.cookie)});
+	assert.equal(report.status,200);const reportText=await report.text();
+	assert(reportText.includes('2026-02-03')); assert(reportText.includes('"sick"')); assert(reportText.includes(`"'  =HYPERLINK(""x"")"`));
+	const foreignReport=await fetch(base+'/v1/reports/attendance.csv',{headers:reportHeaders(foreign.cookie)});assert(!(await foreignReport.text()).includes('2026-02-03'));
+	const workerReport=await fetch(base+'/v1/reports/attendance.csv',{headers:reportHeaders(worker.cookie)});assert.equal(workerReport.status,403);
+
+	// Accounting summaries must include posted lines only, and reconciliations must be tenant-scoped.
+	const cashAccount=(await call('/v1/admin/accounting/accounts',admin.cookie,{code:'1001',name:'Cash',account_type:'asset',normal_balance:'debit'})).body;
+	const incomeAccount=(await call('/v1/admin/accounting/accounts',admin.cookie,{code:'4001',name:'Sales',account_type:'income',normal_balance:'credit'})).body;
+	const foreignAccount=(await call('/v1/admin/accounting/accounts',foreign.cookie,{code:'X100',name:'Foreign',account_type:'asset',normal_balance:'debit'})).body;
+	const journal={entry_date:'2026-01-15',reference:'fixture',description:'fixture',lines:[{account_id:cashAccount.id,debit_cents:100,credit_cents:0},{account_id:incomeAccount.id,debit_cents:0,credit_cents:100}]};
+	await call('/v1/admin/accounting',admin.cookie,journal);
+	const draftId=crypto.randomUUID(),voidId=crypto.randomUUID();
+	sql(`INSERT INTO accounting_journals(id,company_id,number,entry_date,status,created_by) VALUES('${draftId}','${admin.company}','DRAFT-FIXTURE','2026-01-15','draft','${admin.id}'),('${voidId}','${admin.company}','VOID-FIXTURE','2026-01-15','void','${admin.id}'); INSERT INTO accounting_journal_lines(id,journal_id,account_id,debit_cents,credit_cents) VALUES(gen_random_uuid(),'${draftId}','${cashAccount.id}',900,0),(gen_random_uuid(),'${voidId}','${cashAccount.id}',800,0)`);
+	const finances=(await call('/v1/admin/accounting/financial-report',admin.cookie)).body;
+	assert.equal(finances.balances.find((a:any)=>a.code==='1001').balance_cents,100);
+	const exactJournal=crypto.randomUUID();
+	sql(`INSERT INTO accounting_journals(id,company_id,number,entry_date,status,created_by) VALUES('${exactJournal}','${admin.company}','EXACT-FIXTURE','2026-01-16','draft','${admin.id}'); INSERT INTO accounting_journal_lines(id,journal_id,account_id,debit_cents,credit_cents) VALUES(gen_random_uuid(),'${exactJournal}','${cashAccount.id}',9007199254740993,0),(gen_random_uuid(),'${exactJournal}','${incomeAccount.id}',0,9007199254740993); UPDATE accounting_journals SET status='posted' WHERE id='${exactJournal}'`);
+	const exactReport=(await call('/v1/admin/accounting/financial-report',admin.cookie)).body;
+	assert.equal(exactReport.balances.find((a:any)=>a.code==='1001').balance_cents_exact,'9007199254741093');
+	assert.equal(exactReport.totals_exact.asset,'9007199254741093');
+	sql(`DELETE FROM accounting_journal_lines WHERE journal_id='${exactJournal}'; DELETE FROM accounting_journals WHERE id='${exactJournal}' AND company_id='${admin.company}'`);
+	assert.equal(finances.totals.asset,100);
+	const recon={account_id:cashAccount.id,statement_date:'2026-01-31',statement_balance_cents:120,note:'fixture'};
+	const firstRecon=(await call('/v1/admin/accounting/reconciliations',admin.cookie,recon)).body;
+	assert.equal(firstRecon.ledger_balance_cents,100);assert.equal(firstRecon.difference_cents,20);
+	assert.equal((await call('/v1/admin/accounting/reconciliations',admin.cookie,recon)).body.id,firstRecon.id);
+	await call('/v1/admin/accounting/reconciliations',admin.cookie,{...recon,account_id:foreignAccount.id},400);
+	const badAccounting=Bun.spawnSync(['psql',database,'-X','-v','ON_ERROR_STOP=1','-c',`INSERT INTO accounting_reconciliations(id,company_id,account_id,statement_date,statement_balance_cents,ledger_balance_cents,reconciled_by) VALUES(gen_random_uuid(),'${admin.company}','${foreignAccount.id}','2026-01-31',0,0,'${admin.id}')`]);
+	assert.notEqual(badAccounting.exitCode,0);assert(badAccounting.stderr.toString().includes('accounting_reconciliations_account_tenant_fk'));
+
+	await call('/v1/admin/accounting/reconciliations',admin.cookie,{...recon,statement_date:'2026-02-31'},400);
+	await call('/v1/admin/accounting',admin.cookie,{...journal,entry_date:'2026-02-31'},400);
+	await call('/v1/admin/accounting',admin.cookie,{...journal,lines:[{account_id:cashAccount.id,debit_cents:6000000000000000000,credit_cents:0},{account_id:cashAccount.id,debit_cents:6000000000000000000,credit_cents:0},{account_id:incomeAccount.id,debit_cents:0,credit_cents:6000000000000000000}]},400);
+	const accountingPeriod=(await call('/v1/admin/accounting/periods',admin.cookie,{starts_on:'2026-02-01',ends_on:'2026-02-28'})).body;
+	await call('/v1/admin/accounting/periods',admin.cookie,{starts_on:'2026-02-28',ends_on:'2026-03-01'},409);
+	await call(`/v1/admin/accounting/periods/${accountingPeriod.id}/close`,admin.cookie,{});
+	await call('/v1/admin/accounting',admin.cookie,{...journal,entry_date:'2026-02-15'},400);
+	const receivable=(await call('/v1/admin/accounting/accounts',admin.cookie,{code:'1101',name:'Receivable',account_type:'asset',normal_balance:'debit'})).body;
+	await call('/v1/admin/commercial/ledger-mapping',admin.cookie,{cash_account_id:cashAccount.id,receivable_account_id:receivable.id,revenue_account_id:incomeAccount.id});
+	const foreignCustomer=(await call('/v1/admin/commercial/customers',foreign.cookie,{name:'Foreign confidential',email:'foreign@example.test'})).body;
+	const commonDocument={kind:'invoice',issue_date:'2020-01-15',counterparty_id:null,due_date:null,notes:'',lines:[{description:'fixture',quantity:1,unit_price_cents:1000}]};
+	await call('/v1/admin/commercial',admin.cookie,{...commonDocument,counterparty_id:foreignCustomer.id},400);
+	const badCustomer=Bun.spawnSync(['psql',database,'-X','-v','ON_ERROR_STOP=1','-c',`INSERT INTO commercial_documents(id,company_id,kind,number,counterparty_id,issue_date) VALUES(gen_random_uuid(),'${admin.company}','quote','BAD-TENANT','${foreignCustomer.id}','2020-01-01')`]);
+	assert.notEqual(badCustomer.exitCode,0);assert(badCustomer.stderr.toString().includes('commercial_documents_customer_tenant_fk'));
+
+	await call('/v1/admin/commercial',admin.cookie,{...commonDocument,issue_date:'2020-02-31'},400);
+	await call('/v1/admin/commercial',admin.cookie,{...commonDocument,due_date:'2019-12-31'},400);
+	await call('/v1/admin/commercial',admin.cookie,{...commonDocument,lines:[{description:'Bad precision',quantity:1.0001,unit_price_cents:100}]},400);
+	await call('/v1/admin/commercial',admin.cookie,{...commonDocument,lines:[{description:'Too large',quantity:2,unit_price_cents:6000000000000000000}]},400);
+	await call('/v1/admin/commercial',admin.cookie,{...commonDocument,lines:[{description:'Free',quantity:1,unit_price_cents:0}]},400);
+	const fractional=(await call('/v1/admin/commercial',admin.cookie,{...commonDocument,kind:'quote',lines:[{description:'Fraction',quantity:1.005,unit_price_cents:1000}]})).body;
+	assert.equal(fractional.total_cents,1005);
+	assert.equal(sql(`SELECT quantity::text FROM commercial_document_lines WHERE document_id='${fractional.id}'`),'1.005');
+	const invoice=(await call('/v1/admin/commercial',admin.cookie,{kind:'invoice',issue_date:'2020-01-15',counterparty_id:null,due_date:null,notes:'',lines:[{description:'fixture',quantity:1,unit_price_cents:1000}]})).body;
+	await call(`/v1/admin/commercial/documents/${invoice.id}/payments`,admin.cookie,{amount_cents:1001},400);
+	await call(`/v1/admin/commercial/documents/${invoice.id}/payments`,admin.cookie,{amount_cents:400,reference:'first'});
+	const paymentJournalDate=sql(`SELECT j.entry_date::text FROM commercial_payments p JOIN accounting_journals j ON j.id=p.journal_id WHERE p.document_id='${invoice.id}'`);
+	assert.equal(paymentJournalDate,sql(`SELECT (now() AT TIME ZONE timezone)::date::text FROM companies WHERE id='${admin.company}'`));
+	await call(`/v1/admin/commercial/documents/${invoice.id}/payments`,admin.cookie,{amount_cents:601},400);
+	await call(`/v1/admin/commercial/documents/${invoice.id}/payments`,admin.cookie,{amount_cents:600,reference:'final'});
+	await call(`/v1/admin/commercial/documents/${invoice.id}/payments`,admin.cookie,{amount_cents:1},400);
+	assert.equal(sql(`SELECT sum(amount_cents)::text FROM commercial_payments WHERE document_id='${invoice.id}'`),'1000');
+	const quote=(await call('/v1/admin/commercial',admin.cookie,{kind:'quote',issue_date:'2020-01-15',counterparty_id:null,due_date:null,notes:'',lines:[{description:'fixture',quantity:1,unit_price_cents:100}]})).body;
+	await call(`/v1/admin/commercial/documents/${quote.id}/payments`,admin.cookie,{amount_cents:1},400);
+
 	const privateThread = crypto.randomUUID();
 	sql(`INSERT INTO collaboration_threads(id,company_id,created_by,kind,title) VALUES ('${privateThread}','${admin.company}','${employee.id}','personal','Private conversation'); INSERT INTO collaboration_thread_members(thread_id,company_id,user_id) VALUES ('${privateThread}','${admin.company}','${employee.id}'); INSERT INTO collaboration_messages(id,company_id,thread_id,author_id,body) VALUES (gen_random_uuid(),'${admin.company}','${privateThread}','${employee.id}','Confidential message')`);
 	assert(!(await call('/v1/admin/collaboration', admin.cookie)).body.some((thread: any) => thread.id === privateThread));
 	assert((await call('/v1/collaboration', worker.cookie)).body.some((thread: any) => thread.id === privateThread));
 	await call(`/v1/admin/collaboration/${privateThread}/messages`, admin.cookie, { body: 'unauthorized' }, 403);
+	// Stream from one API instance; commit through another when TEST_API_SECOND_URL is supplied.
+	const streamHeaders=(cookie:string)=>({cookie,...(process.env.API_INTERNAL_KEY?{'x-paspapan-service-key':process.env.API_INTERNAL_KEY}:{})});
+	const streamAbort=new AbortController(), outsiderAbort=new AbortController();
+	const memberStream=await fetch(base+'/v1/events/stream',{headers:streamHeaders(worker.cookie),signal:streamAbort.signal});
+	const outsiderStream=await fetch(base+'/v1/events/stream',{headers:streamHeaders(admin.cookie),signal:outsiderAbort.signal});
+	assert.equal(memberStream.status,200); assert.equal(outsiderStream.status,200);
+	const memberReader=memberStream.body!.getReader(), outsiderReader=outsiderStream.body!.getReader();
+	await memberReader.read(); await outsiderReader.read();
+	const secondBase=process.env.TEST_API_SECOND_URL??base;
+	assert(['127.0.0.1','localhost'].includes(new URL(secondBase).hostname));
+	const replayCursor=sql(`SELECT last_sequence FROM collaboration_event_cursors WHERE company_id='${admin.company}'`);
+	const postAcross=await fetch(secondBase+`/v1/collaboration/${privateThread}/messages`,{method:'POST',headers:{...streamHeaders(worker.cookie),Origin:origin,'content-type':'application/json'},body:JSON.stringify({body:'Cross-instance event'})});
+	assert.equal(postAcross.status,200);
+	const event=await Promise.race([memberReader.read(),Bun.sleep(4000).then(()=>{throw new Error('Collaboration event was not delivered');})]);
+	assert(new TextDecoder().decode(event.value).includes('event: collaboration_changed'));
+	const outsiderEvent=await Promise.race([outsiderReader.read().then(result=>new TextDecoder().decode(result.value)),Bun.sleep(1000).then(()=>'timeout')]);
+	assert.equal(outsiderEvent,'timeout');
+	const replayAbort=new AbortController();
+	const replay=await fetch(base+'/v1/events/stream',{headers:{...streamHeaders(worker.cookie),'Last-Event-ID':replayCursor},signal:replayAbort.signal});
+	const replayReader=replay.body!.getReader();
+	const replayed=await Promise.race([replayReader.read(),Bun.sleep(4000).then(()=>{throw new Error('Replay timed out');})]);
+	const replayText=new TextDecoder().decode(replayed.value);assert(replayText.includes('event: collaboration_changed'));assert.match(replayText,/id: \d+/);
+	replayAbort.abort();
+	const deniedReplayAbort=new AbortController();
+	const deniedReplay=await fetch(base+'/v1/events/stream',{headers:{...streamHeaders(admin.cookie),'Last-Event-ID':replayCursor},signal:deniedReplayAbort.signal});
+	const deniedReader=deniedReplay.body!.getReader();const deniedFirst=new TextDecoder().decode((await deniedReader.read()).value);assert(!deniedFirst.includes('collaboration_changed'));deniedReplayAbort.abort();
+
+	streamAbort.abort();outsiderAbort.abort();
+
 	sql(`UPDATE collaboration_threads SET archived_at=now() WHERE id='${privateThread}'`);
 	await call(`/v1/collaboration/${privateThread}/messages`, worker.cookie, { body: 'archived' }, 403);
 	const room = (await call('/v1/admin/collaboration', admin.cookie, { title: 'Shared room', kind: 'group', member_ids: [employee.id] })).body;
+	await call(`/v1/admin/collaboration/${room.id}/messages`, admin.cookie, {body:'invalid mention',mention_ids:[foreign.id]}, 400);
+	await call(`/v1/collaboration/${room.id}/messages`, worker.cookie, {body:'also invalid',mention_ids:[foreign.id]}, 400);
+	await call(`/v1/admin/collaboration/${room.id}/messages`, admin.cookie, {body:'Please review',mention_ids:[employee.id,employee.id,admin.id]});
+	const mentionedRoom=(await call('/v1/collaboration',worker.cookie)).body.find((entry:any)=>entry.id===room.id);
+	assert(mentionedRoom.members.some((member:any)=>member.id===admin.id));
+	assert.deepEqual(mentionedRoom.messages.find((message:any)=>message.body==='Please review').mentions.map((member:any)=>member.id),[employee.id]);
+	assert.equal(sql(`SELECT count(*) FROM notifications WHERE company_id='${admin.company}' AND user_id='${employee.id}' AND title='Anda disebut dalam percakapan'`),'1');
+	assert.equal(sql(`SELECT count(*) FROM notifications WHERE company_id='${admin.company}' AND user_id='${admin.id}' AND title='Anda disebut dalam percakapan'`),'0');
+	await call(`/v1/collaboration/${room.id}/messages`, worker.cookie, {body:'Reply',mention_ids:[admin.id]});
+	assert.equal(sql(`SELECT count(*) FROM notifications WHERE company_id='${admin.company}' AND user_id='${admin.id}' AND title='Anda disebut dalam percakapan'`),'1');
 	const sharedFile = (await call('/v1/files', admin.cookie, { file_name: 'note.txt', content_type: 'text/plain', data_base64: Buffer.from('Shared message file').toString('base64') }, 201)).body;
 	await call(`/v1/admin/collaboration/${room.id}/messages`, admin.cookie, { body: 'See attachment', file_id: sharedFile.id });
 	const fileResponse = await fetch(base + `/v1/files/${sharedFile.id}/download`, { headers: { cookie: worker.cookie, ...(process.env.API_INTERNAL_KEY ? { 'x-paspapan-service-key': process.env.API_INTERNAL_KEY } : {}) } });
@@ -59,6 +182,7 @@ try {
 	const mutation = { device_key: deviceKey, credential: device.credential, idempotency_key: crypto.randomUUID(), resource_type: 'test', resource_id: crypto.randomUUID(), payload: { value: 1 }, base_cursor: 0 };
 	const applied = (await call('/v1/devices/sync/mutations', worker.cookie, mutation)).body;
 	assert.equal(applied.cursor, 1);
+	assert.equal(applied.status, 'recorded'); assert.equal(applied.applied, false);
 	const retried = (await call('/v1/devices/sync/mutations', worker.cookie, mutation)).body;
 	assert.equal(retried.duplicate, true);
 	assert.equal(retried.mutation_id, applied.mutation_id);
@@ -72,12 +196,27 @@ try {
 	assert.equal(stale.cursor, 1);
 	const next = (await call('/v1/devices/sync/mutations', worker.cookie, { ...mutation, credential: renewed.credential, idempotency_key: crypto.randomUUID(), base_cursor: 1 })).body;
 	assert.equal(next.cursor, 2);
+	const media={device_key:deviceKey,credential:renewed.credential,idempotency_key:crypto.randomUUID(),metadata:{part:1}};
+	const firstMedia=(await call('/v1/devices/sync/media',worker.cookie,media)).body;
+	const duplicateMedia=(await call('/v1/devices/sync/media',worker.cookie,media)).body;
+	assert.equal(duplicateMedia.id,firstMedia.id); assert.equal(duplicateMedia.duplicate,true);
+	await call('/v1/devices/sync/media',worker.cookie,{...media,metadata:{part:2}},409);
+	await call('/v1/devices/sync/media',worker.cookie,{...media,idempotency_key:'x'.repeat(201)},400);
+	await call('/v1/devices/sync/register',worker.cookie,{device_key:deviceKey,label:'x'.repeat(161)},400);
+	sql(`UPDATE device_sync_devices SET revoked_at=now() WHERE id='${device.device_id}'`);
+	await call('/v1/devices/sync/register',worker.cookie,{device_key:deviceKey},409);
+	await call('/v1/devices/sync/media',worker.cookie,media,401);
+	await call('/v1/devices/sync/mutations',worker.cookie,{...mutation,credential:renewed.credential},401);
+
 	await call('/v1/admin/overview', admin.cookie);
 	await call('/v1/admin/activity-logs', admin.cookie);
 	await call('/v1/admin/attendances?month=2026-01',admin.cookie);
 	await call('/v1/admin/attendances?month=invalid',admin.cookie,undefined,400);
 	const posProduct = (await call('/v1/admin/pos/products', admin.cookie, { sku: 'POS-REGRESSION', name: 'POS regression', price_cents: 100, stock_qty: 5 })).body;
 	await call('/v1/admin/pos', admin.cookie, { lines: [{ product_id: posProduct.id, quantity: 3 }, { product_id: posProduct.id, quantity: 3 }] }, 400);
+	await call('/v1/admin/pos/products', admin.cookie, { sku: 'POS-REGRESSION', name: 'Duplicate', price_cents: 100, stock_qty: 0 }, 400);
+	await call('/v1/admin/pos', admin.cookie, { lines: [{ product_id: posProduct.id, quantity: 1 }], payment_method:'   ' }, 400);
+	assert.deepEqual((await call('/v1/admin/pos',admin.cookie)).body.stock_movements.filter((m:any)=>m.sku==='POS-REGRESSION').map((m:any)=>[m.kind,m.quantity_delta,m.balance_after]),[['opening',5,5]]);
 	let pos = (await call('/v1/admin/pos', admin.cookie)).body;
 	assert.equal(pos.products.find((product: any) => product.id === posProduct.id).stock_qty, 5);
 	assert.equal(pos.sales.length, 0);
@@ -86,12 +225,160 @@ try {
 	pos = (await call('/v1/admin/pos', admin.cookie)).body;
 	assert.equal(pos.products.find((product: any) => product.id === largeProduct.id).stock_qty, 3);
 	assert.equal(pos.sales.length, 0);
-	const validSale = (await call('/v1/admin/pos', admin.cookie, { lines: [{ product_id: posProduct.id, quantity: 2 }, { product_id: posProduct.id, quantity: 3 }] })).body;
+	const saleKey=crypto.randomUUID();
+	const validSale = (await call('/v1/admin/pos', admin.cookie, { lines: [{ product_id: posProduct.id, quantity: 2 }, { product_id: posProduct.id, quantity: 3 }], idempotency_key:saleKey })).body;
+	const retrySale=(await call('/v1/admin/pos',admin.cookie,{lines:[{product_id:posProduct.id,quantity:5}],idempotency_key:saleKey})).body;
+	assert.equal(retrySale.id,validSale.id); assert.equal(retrySale.duplicate,true);
+	await call('/v1/admin/pos',admin.cookie,{lines:[{product_id:posProduct.id,quantity:4}],idempotency_key:saleKey},409);
+	assert.equal(sql(`SELECT count(*) FROM pos_sales WHERE company_id='${admin.company}' AND idempotency_key='${saleKey}'`),'1');
 	assert.equal(validSale.total_cents, 500);
 	assert.equal((await call('/v1/admin/pos', admin.cookie)).body.products.find((product: any) => product.id === posProduct.id).stock_qty, 0);
+	await call(`/v1/admin/pos/sales/${validSale.id}/refund`, foreign.cookie, { note: 'Cross tenant' }, 400);
+	sql(`UPDATE pos_products SET stock_qty=2147483647 WHERE id='${posProduct.id}'`);
+	await call(`/v1/admin/pos/sales/${validSale.id}/refund`, admin.cookie, { note:'Overflow' }, 400);
+	assert.equal(sql(`SELECT status FROM pos_sales WHERE id='${validSale.id}'`),'paid');
+	assert.equal(sql(`SELECT count(*) FROM pos_stock_movements WHERE sale_id='${validSale.id}' AND kind='refund'`),'0');
+	sql(`UPDATE pos_products SET stock_qty=0 WHERE id='${posProduct.id}'`);
 	await call(`/v1/admin/pos/sales/${validSale.id}/refund`, admin.cookie, { note: 'Regression test' });
 	assert.equal((await call('/v1/admin/pos', admin.cookie)).body.products.find((product: any) => product.id === posProduct.id).stock_qty, 5);
 	await call(`/v1/admin/pos/sales/${validSale.id}/refund`, admin.cookie, { note: 'Duplicate' }, 400);
+	// Long receipts must retain every line, including items beyond the first PDF page.
+	sql(`INSERT INTO pos_sale_lines(id,sale_id,product_name,quantity,unit_price_cents,total_cents) SELECT gen_random_uuid(),'${validSale.id}',CASE WHEN n=55 THEN 'Éléonore LONG-ITEM-55' ELSE 'LONG-ITEM-'||n::text END,1,100,100 FROM generate_series(1,55) n`);
+	const fullReceipt=await fetch(base+`/v1/admin/pos/sales/${validSale.id}/receipt/pdf`,{headers:reportHeaders(admin.cookie)});assert.equal(fullReceipt.status,200);
+	const receiptBytes=Buffer.from(await fullReceipt.arrayBuffer());assert(receiptBytes.includes(Buffer.from('/Count 2')));assert(receiptBytes.includes(Buffer.from('/ToUnicode')));
+	if(Bun.which('pdfinfo') && Bun.which('pdftotext')){
+		const info=Bun.spawnSync(['pdfinfo','-'],{stdin:receiptBytes});assert.equal(info.exitCode,0);assert.match(info.stdout.toString(),/Pages:\s+2/);
+		const extracted=Bun.spawnSync(['pdftotext','-','-'],{stdin:receiptBytes});assert.equal(extracted.exitCode,0);assert(extracted.stdout.toString().includes('Éléonore LONG-ITEM-55'));
+		if(Bun.which('pdffonts')){const fonts=Bun.spawnSync(['pdffonts','-'],{stdin:receiptBytes});assert.equal(fonts.exitCode,0);assert.match(fonts.stdout.toString(),/NotoSans.*yes/);}
+	}
+
+
+	const stockHistory=(await call('/v1/admin/pos',admin.cookie)).body.stock_movements.filter((m:any)=>m.sku==='POS-REGRESSION');
+	assert.equal(stockHistory.length,3);
+	assert(stockHistory.some((m:any)=>m.kind==='sale' && m.quantity_delta===-5 && m.balance_after===0));
+	assert(stockHistory.some((m:any)=>m.kind==='refund' && m.quantity_delta===5 && m.balance_after===5));
+	assert(!(await call('/v1/admin/pos',foreign.cookie)).body.stock_movements.some((m:any)=>m.sku==='POS-REGRESSION'));
+	assert.equal(sql(`SELECT count(*) FROM audit_events WHERE company_id='${admin.company}' AND event_type IN ('pos.product_created','pos.sale_created','pos.sale_refunded')`),'4');
+	const adjustment={expected_stock:5,quantity_delta:10,reason:'Penerimaan stok',idempotency_key:crypto.randomUUID()};
+	const adjusted=(await call(`/v1/admin/pos/products/${posProduct.id}/stock-adjustments`,admin.cookie,adjustment)).body;
+	assert.equal(adjusted.stock_qty,15); assert.equal(adjusted.duplicate,false);
+	const duplicateAdjustment=(await call(`/v1/admin/pos/products/${posProduct.id}/stock-adjustments`,admin.cookie,adjustment)).body;
+	assert.equal(duplicateAdjustment.id,adjusted.id); assert.equal(duplicateAdjustment.duplicate,true);
+	await call(`/v1/admin/pos/products/${posProduct.id}/stock-adjustments`,admin.cookie,{...adjustment,quantity_delta:11},409);
+	await call(`/v1/admin/pos/products/${posProduct.id}/stock-adjustments`,admin.cookie,{...adjustment,idempotency_key:crypto.randomUUID()},409);
+	await call(`/v1/admin/pos/products/${posProduct.id}/stock-adjustments`,admin.cookie,{...adjustment,expected_stock:15,quantity_delta:-16,idempotency_key:crypto.randomUUID()},400);
+	await call(`/v1/admin/pos/products/${posProduct.id}/stock-adjustments`,worker.cookie,{...adjustment,idempotency_key:crypto.randomUUID()},403);
+	await call(`/v1/admin/pos/products/${posProduct.id}/stock-adjustments`,foreign.cookie,{...adjustment,idempotency_key:crypto.randomUUID()},400);
+	const stockAdjustment=(await call('/v1/admin/pos',admin.cookie)).body.stock_movements.find((m:any)=>m.id===adjusted.id);
+	assert.equal(stockAdjustment.reason,'Penerimaan stok'); assert.equal(stockAdjustment.balance_after,15);
+	assert.equal(sql(`SELECT count(*) FROM audit_events WHERE company_id='${admin.company}' AND event_type='pos.stock_adjusted'`),'1');
+	const concurrentSale={lines:[{product_id:posProduct.id,quantity:1}],idempotency_key:crypto.randomUUID()};
+	const concurrentResults=await Promise.all([call('/v1/admin/pos',admin.cookie,concurrentSale),call('/v1/admin/pos',admin.cookie,concurrentSale)]);
+	assert.equal(concurrentResults[0].body.id,concurrentResults[1].body.id);
+	assert.equal(concurrentResults.filter(result=>result.body.duplicate).length,1);
+	assert.equal((await call('/v1/admin/pos',admin.cookie)).body.products.find((p:any)=>p.id===posProduct.id).stock_qty,14);
+	const editDraft={sku:'POS-REGRESSION',name:'Renamed product',price_cents:200,is_active:true,version:1};
+	await call(`/v1/admin/pos/products/${posProduct.id}`,worker.cookie,editDraft,403);
+	await call(`/v1/admin/pos/products/${posProduct.id}`,foreign.cookie,editDraft,400);
+	const edited=(await call(`/v1/admin/pos/products/${posProduct.id}`,admin.cookie,editDraft)).body; assert.equal(edited.version,2);
+	await call(`/v1/admin/pos/products/${posProduct.id}`,admin.cookie,editDraft,409);
+	await call(`/v1/admin/pos/products/${posProduct.id}`,admin.cookie,{...editDraft,sku:'POS-LARGE',version:2},409);
+	await call('/v1/admin/pos',admin.cookie,{lines:[{product_id:posProduct.id,quantity:1,expected_unit_price_cents:100}]},409);
+	assert.equal((await call('/v1/admin/pos',admin.cookie)).body.products.find((p:any)=>p.id===posProduct.id).stock_qty,14);
+	const pricedSale=(await call('/v1/admin/pos',admin.cookie,{lines:[{product_id:posProduct.id,quantity:1,expected_unit_price_cents:200}]})).body;
+	assert.equal(pricedSale.total_cents,200);
+	assert.equal(sql(`SELECT unit_price_cents FROM pos_sale_lines WHERE sale_id='${validSale.id}' AND product_id='${posProduct.id}'`),'100');
+	await call(`/v1/admin/pos/products/${posProduct.id}`,admin.cookie,{...editDraft,version:2,is_active:false});
+	await call('/v1/admin/pos',admin.cookie,{lines:[{product_id:posProduct.id,quantity:1,expected_unit_price_cents:200}]},400);
+	assert.equal(sql(`SELECT count(*) FROM audit_events WHERE company_id='${admin.company}' AND event_type='pos.product_updated'`),'2');
+	const posReport=await fetch(base+'/v1/reports/pos.csv',{headers:reportHeaders(admin.cookie)});assert.equal(posReport.status,200);
+	const posCsv=await posReport.text();assert(posCsv.includes(validSale.receipt_number));assert(posCsv.includes('"refunded"'));assert(posCsv.includes(pricedSale.receipt_number));
+	const otherPosReport=await fetch(base+'/v1/reports/pos.csv',{headers:reportHeaders(foreign.cookie)});assert(!(await otherPosReport.text()).includes(validSale.receipt_number));
+	assert.equal((await fetch(base+'/v1/reports/pos.csv',{headers:reportHeaders(worker.cookie)})).status,403);
+	const posPdf=await fetch(base+'/v1/reports/pos/pdf',{headers:reportHeaders(admin.cookie)});assert.equal(posPdf.status,200);assert.equal((await posPdf.text()).slice(0,8),'%PDF-1.4');
+	assert.equal((await fetch(base+'/v1/reports/pos/pdf',{headers:reportHeaders(worker.cookie)})).status,403);
+	// Exports must identify truncation rather than present an incomplete report as complete.
+	sql(`INSERT INTO pos_sales(id,company_id,receipt_number,total_cents,payment_method) SELECT gen_random_uuid(),'${admin.company}','LIMIT-'||n,0,'cash' FROM generate_series(1,10001) n`);
+	const limitedCsv=await fetch(base+'/v1/reports/pos.csv',{headers:reportHeaders(admin.cookie)});
+	assert.equal(limitedCsv.status,200); assert.equal(limitedCsv.headers.get('x-report-truncated'),'true');
+	assert(limitedCsv.headers.get('content-disposition')?.includes('-partial.csv'));
+	assert.equal((await limitedCsv.text()).trimEnd().split('\n').length,10001);
+	const limitedPdf=await fetch(base+'/v1/reports/pos/pdf',{headers:reportHeaders(admin.cookie)});
+	assert.equal(limitedPdf.headers.get('x-report-truncated'),'true');
+	assert(limitedPdf.headers.get('content-disposition')?.includes('-partial.pdf'));
+	sql(`DELETE FROM pos_sales WHERE company_id='${admin.company}' AND receipt_number LIKE 'LIMIT-%'`);
+	// Posting and reversal are atomic with POS stock and respect tenant and period boundaries.
+	const taxAccount=(await call('/v1/admin/accounting/accounts',admin.cookie,{code:'2101',name:'Sales tax',account_type:'liability',normal_balance:'credit'})).body;
+	const mapping={enabled:true,cash_account_id:cashAccount.id,transfer_account_id:null,qris_account_id:null,revenue_account_id:incomeAccount.id,tax_account_id:taxAccount.id,version:null};
+	await call('/v1/admin/pos/ledger-settings',worker.cookie,undefined,403);
+	assert.equal((await call('/v1/admin/pos/ledger-settings',admin.cookie)).body,null);
+	await call('/v1/admin/pos/ledger-settings',admin.cookie,{...mapping,cash_account_id:foreignAccount.id},400);
+	await call('/v1/admin/pos/ledger-settings',admin.cookie,{...mapping,revenue_account_id:cashAccount.id},400);
+	assert.equal((await call('/v1/admin/pos/ledger-settings',admin.cookie,mapping)).body.version,1);
+	await call('/v1/admin/pos/ledger-settings',admin.cookie,mapping,409);
+	const ledgerProduct=(await call('/v1/admin/pos/products',admin.cookie,{sku:'LEDGER-TEST',name:'Ledger test',price_cents:100,stock_qty:10})).body;
+	const ledgerRequest={lines:[{product_id:ledgerProduct.id,quantity:2}],discount_cents:50,tax_cents:25,payment_method:'cash',idempotency_key:crypto.randomUUID()};
+	const ledgerSale=(await call('/v1/admin/pos',admin.cookie,ledgerRequest)).body;
+	assert.equal(ledgerSale.total_cents,175);
+	assert.equal((await call('/v1/admin/pos',admin.cookie,ledgerRequest)).body.id,ledgerSale.id);
+	const ledgerId=sql(`SELECT sale_journal_id FROM pos_sales WHERE id='${ledgerSale.id}'`);
+	assert.match(ledgerId,/^[0-9a-f-]{36}$/);
+	assert.equal(sql(`SELECT string_agg(a.code||':'||l.debit_cents||':'||l.credit_cents,',' ORDER BY a.code) FROM accounting_journal_lines l JOIN accounting_accounts a ON a.id=l.account_id WHERE l.journal_id='${ledgerId}'`),'1001:175:0,2101:0:25,4001:0:150');
+	assert.equal(sql(`SELECT count(*) FROM accounting_journals WHERE source_type='pos_sale' AND source_id='${ledgerSale.id}' AND status='posted'`),'1');
+	await call('/v1/admin/pos',admin.cookie,{...ledgerRequest,payment_method:'transfer',idempotency_key:crypto.randomUUID()},400);
+	assert.equal(sql(`SELECT stock_qty FROM pos_products WHERE id='${ledgerProduct.id}'`),'8');
+	const ledgerToday=sql(`SELECT (now() AT TIME ZONE timezone)::date FROM companies WHERE id='${admin.company}'`);
+	const closed=(await call('/v1/admin/accounting/periods',admin.cookie,{starts_on:ledgerToday,ends_on:ledgerToday})).body;
+	await call(`/v1/admin/accounting/periods/${closed.id}/close`,admin.cookie,{});
+	await call(`/v1/admin/pos/sales/${ledgerSale.id}/refund`,admin.cookie,{note:'Closed period'},409);
+	assert.equal(sql(`SELECT status||':'||(SELECT stock_qty FROM pos_products WHERE id='${ledgerProduct.id}') FROM pos_sales WHERE id='${ledgerSale.id}'`),'paid:8');
+	sql(`DELETE FROM accounting_periods WHERE id='${closed.id}' AND company_id='${admin.company}'`);
+	await call('/v1/admin/pos/ledger-settings',admin.cookie,{...mapping,enabled:false,version:1});
+	await call(`/v1/admin/pos/sales/${ledgerSale.id}/refund`,admin.cookie,{note:'Reverse original'});
+	const refundId=sql(`SELECT refund_journal_id FROM pos_sales WHERE id='${ledgerSale.id}'`);
+	assert.match(refundId,/^[0-9a-f-]{36}$/);
+	assert.equal(sql(`SELECT string_agg(a.code||':'||l.debit_cents||':'||l.credit_cents,',' ORDER BY a.code) FROM accounting_journal_lines l JOIN accounting_accounts a ON a.id=l.account_id WHERE l.journal_id='${refundId}'`),'1001:0:175,2101:25:0,4001:150:0');
+	assert.equal(sql(`SELECT stock_qty FROM pos_products WHERE id='${ledgerProduct.id}'`),'10');
+	await call(`/v1/admin/pos/sales/${ledgerSale.id}/refund`,admin.cookie,{note:'Duplicate'},400);
+	const unposted=(await call('/v1/admin/pos',admin.cookie,{...ledgerRequest,idempotency_key:crypto.randomUUID()})).body;
+	assert.equal(sql(`SELECT sale_journal_id IS NULL FROM pos_sales WHERE id='${unposted.id}'`),'t');
+	const scheduledPos=(await call('/v1/reports/schedules',admin.cookie,{report_key:'pos',format:'csv',frequency:'daily',recipient_email:'fixture@example.test'})).body;
+	assert((await call('/v1/reports/schedules',admin.cookie)).body.some((item:any)=>item.id===scheduledPos.id));
+	sql(`INSERT INTO member_access(company_id,user_id,grants) VALUES('${admin.company}','${employee.id}',ARRAY['admin.reports.view'])`);
+	for(const key of ['attendance','payroll','leave','accounting']) {
+		assert.equal((await fetch(base+`/v1/reports/${key}.csv`,{headers:reportHeaders(worker.cookie)})).status,403);
+		assert.equal((await fetch(base+`/v1/reports/${key}/pdf`,{headers:reportHeaders(worker.cookie)})).status,403);
+		await call('/v1/reports/schedules',worker.cookie,{report_key:key,format:'csv',frequency:'daily',recipient_email:'fixture@example.test'},403);
+	}
+	sql(`UPDATE member_access SET grants=ARRAY['admin.reports.view','admin.payroll.view'] WHERE company_id='${admin.company}' AND user_id='${employee.id}'`);
+	assert.equal((await fetch(base+'/v1/reports/payroll.csv',{headers:reportHeaders(worker.cookie)})).status,200);
+	assert.equal((await fetch(base+'/v1/reports/attendance.csv',{headers:reportHeaders(worker.cookie)})).status,403);
+	for(const [key,permission] of [['attendance','admin.attendances.view'],['leave','requests.approvals.company'],['accounting','admin.accounting.view']]){
+		sql(`UPDATE member_access SET grants=ARRAY['admin.reports.view','${permission}'] WHERE company_id='${admin.company}' AND user_id='${employee.id}'`);
+		const allowed=await fetch(base+`/v1/reports/${key}.csv`,{headers:reportHeaders(worker.cookie)});assert.equal(allowed.status,200,`${key}: ${await allowed.text()}`);
+		assert.equal((await fetch(base+'/v1/reports/payroll.csv',{headers:reportHeaders(worker.cookie)})).status,403);
+	}
+
+	assert.equal((await fetch(base+'/v1/reports/pos.csv',{headers:reportHeaders(worker.cookie)})).status,403);
+	assert.equal((await fetch(base+'/v1/reports/pos/pdf',{headers:reportHeaders(worker.cookie)})).status,403);
+	await call('/v1/reports/schedules',worker.cookie,{report_key:'pos',format:'csv',frequency:'daily',recipient_email:'fixture@example.test'},403);
+	assert(!(await call('/v1/reports/schedules',worker.cookie)).body.some((item:any)=>item.id===scheduledPos.id));
+	sql(`DELETE FROM member_access WHERE company_id='${admin.company}' AND user_id='${employee.id}'`);
+
+
+	await call(`/v1/reports/schedules/${scheduledPos.id}/status`,foreign.cookie,{active:false,version:1},400);
+	await call(`/v1/reports/schedules/${scheduledPos.id}/status`,worker.cookie,{active:false,version:1},403);
+	const paused=(await call(`/v1/reports/schedules/${scheduledPos.id}/status`,admin.cookie,{active:false,version:1})).body;assert.equal(paused.version,2);
+	assert.equal(sql(`SELECT is_active FROM report_schedules WHERE id='${scheduledPos.id}'`),'f');
+	await call(`/v1/reports/schedules/${scheduledPos.id}/status`,admin.cookie,{active:true,version:1},409);
+	const resumed=(await call(`/v1/reports/schedules/${scheduledPos.id}/status`,admin.cookie,{active:true,version:2})).body;assert.equal(resumed.version,3);
+	assert.equal(sql(`SELECT count(*) FROM audit_events WHERE company_id='${admin.company}' AND event_type='report.schedule_status_changed'`),'2');
+	sql(`DELETE FROM report_schedules WHERE id='${scheduledPos.id}'`);
+
+
+
+
+
 	const health=(await call('/v1/admin/system-health',admin.cookie)).body;
 	assert(health.postgres.sessions.every((session:{query_preview:string})=>session.query_preview==='[redacted]'));
 	await call('/v1/admin/announcements', worker.cookie, undefined, 403);
@@ -133,10 +420,22 @@ try {
 	await call('/v1/admin/payrolls', worker.cookie, periodDraft, 403);
 	await call('/v1/admin/payrolls', admin.cookie, { ...periodDraft, status: 'published' }, 400);
 	const periodId = (await call('/v1/admin/payrolls', admin.cookie, periodDraft, 201)).body.period_id;
+	await call('/v1/admin/payrolls',admin.cookie,{period_start:'2026-01-31',period_end:'2026-02-10',status:'draft'},409);
+	await call('/v1/admin/payrolls',admin.cookie,{period_start:'2025-12-01',period_end:'2026-02-10',status:'draft'},409);
+	await call('/v1/admin/payrolls',foreign.cookie,{period_start:'2026-01-31',period_end:'2026-02-10',status:'draft'},201);
+	const payrollRace=await Promise.all([{period_start:'2028-01-01',period_end:'2028-01-31',status:'draft'},{period_start:'2028-01-15',period_end:'2028-02-15',status:'draft'}].map(body=>fetch(base+'/v1/admin/payrolls',{method:'POST',headers:{cookie:admin.cookie,'content-type':'application/json',Origin:origin,...(process.env.API_INTERNAL_KEY?{'x-paspapan-service-key':process.env.API_INTERNAL_KEY}:{})},body:JSON.stringify(body)})));
+	assert.deepEqual(payrollRace.map(response=>response.status).sort(),[201,409]);
+	assert.equal(sql(`SELECT count(*) FROM payroll_periods WHERE company_id='${admin.company}' AND period_start >= '2028-01-01' AND period_start < '2028-03-01'`),'1');
+	sql(`DELETE FROM payroll_periods WHERE company_id='${admin.company}' AND period_start >= '2028-01-01' AND period_start < '2028-03-01'`);
 	let period = (await call('/v1/payrolls', admin.cookie)).body.periods.find((entry: any) => entry.id === periodId);
 	await call('/v1/admin/payrolls', admin.cookie, { ...periodDraft, version: period.version, user_id: foreign.id, gross_amount: 100, deduction_amount: 0 }, 400);
 	await call('/v1/admin/payrolls', admin.cookie, { ...periodDraft, version: period.version, user_id: employee.id, gross_amount: 100, deduction_amount: 101 }, 400);
 	await call('/v1/admin/payrolls', admin.cookie, { ...periodDraft, version: period.version, user_id: employee.id, gross_amount: 6000000, deduction_amount: 250000 }, 201);
+	const payrollReport=await fetch(base+'/v1/reports/payroll.csv',{headers:reportHeaders(admin.cookie)});
+	assert.equal(payrollReport.status,200);
+	const payrollReportText=await payrollReport.text();
+	assert(payrollReportText.startsWith('employee,email,period_start,period_end,period_status,net_amount'));
+	assert(payrollReportText.includes('"draft","5750000.00"'));
 	assert.equal((await call('/v1/payrolls', worker.cookie)).body.records.length, 0);
 	period = (await call('/v1/payrolls', admin.cookie)).body.periods.find((entry: any) => entry.id === periodId);
 	const bankAccount={user_id:employee.id,bank_code:'TEST-BANK',account_number:'000112233',account_name:'Operations Employee',version:null};
@@ -163,6 +462,19 @@ try {
 	const leaveTypeBody={kind:'leave_type',name:'Annual leave',active:true,holiday_date:null,annual_days:12};
 	await call('/v1/admin/organization/reference-data',worker.cookie,leaveTypeBody,403);
 	const leaveType=(await call('/v1/admin/organization/reference-data',admin.cookie,leaveTypeBody)).body;
+	const futureYear=Number(sql(`SELECT extract(year FROM now() AT TIME ZONE timezone)::int+1 FROM companies WHERE id='${admin.company}'`));
+	const reservedFixture=crypto.randomUUID();
+	sql(`INSERT INTO workforce_requests(id,company_id,user_id,kind,starts_on,ends_on,reason,status,leave_type_id,charged_leave_days) VALUES('${reservedFixture}','${admin.company}','${admin.id}','leave','${futureYear}-01-01','${futureYear}-01-03','Fixture','approved','${leaveType.id}',3)`);
+	await call('/v1/admin/organization/leave-entitlements',admin.cookie,{user_id:employee.id,leave_type_id:leaveType.id,year:futureYear,days:10},204);
+	const overriddenFixture=crypto.randomUUID();
+	sql(`INSERT INTO workforce_requests(id,company_id,user_id,kind,starts_on,ends_on,reason,status,leave_type_id,charged_leave_days) VALUES('${overriddenFixture}','${admin.company}','${employee.id}','leave','${futureYear}-02-01','${futureYear}-02-09','Fixture','approved','${leaveType.id}',9)`);
+	await call('/v1/admin/organization/reference-data',admin.cookie,{...leaveTypeBody,id:leaveType.id,version:1,annual_days:2},409);
+	// Previously inconsistent data must not prevent renaming or increasing the allowance.
+	sql(`UPDATE organization_reference_data SET annual_days=2 WHERE id='${leaveType.id}' AND company_id='${admin.company}'`);
+	await call('/v1/admin/organization/reference-data',admin.cookie,{...leaveTypeBody,id:leaveType.id,version:1,annual_days:2});
+	await call('/v1/admin/organization/reference-data',admin.cookie,{...leaveTypeBody,id:leaveType.id,version:2,annual_days:3});
+	await call('/v1/admin/organization/reference-data',admin.cookie,{...leaveTypeBody,id:leaveType.id,version:3,annual_days:12});
+	sql(`DELETE FROM workforce_requests WHERE id IN ('${reservedFixture}','${overriddenFixture}') AND company_id='${admin.company}'`);
 	await call('/v1/admin/organization/reference-data',admin.cookie,{...leaveTypeBody,id:leaveType.id,version:0},409);
 	await call('/v1/admin/organization/reference-data',foreign.cookie,{...leaveTypeBody,id:leaveType.id,version:1},409);
 	await call('/v1/admin/organization/reference-data',admin.cookie,{kind:'holiday',name:'Holiday',active:true,holiday_date:null,annual_days:null},400);
@@ -170,6 +482,7 @@ try {
 	await call('/v1/admin/organization/leave-entitlements',admin.cookie,entitlement,204);
 	await call('/v1/admin/organization/leave-entitlements',admin.cookie,entitlement,409);
 	const balances=(await call('/v1/leave-balances',worker.cookie)).body;
+	assert.equal(balances[0].year,Number(sql(`SELECT extract(year FROM now() AT TIME ZONE timezone)::int FROM companies WHERE id='${admin.company}'`)));
 	assert.equal(balances[0].days,3);
 	const leaveRequest={kind:'leave',starts_on:'2026-11-02',ends_on:'2026-11-03',reason:'Operations leave test',leave_type_id:leaveType.id};
 	await call('/v1/requests',worker.cookie,{...leaveRequest,leave_type_id:null},400);
@@ -179,6 +492,17 @@ try {
 	await call(`/v1/requests/${leave.id}/cancel`,worker.cookie,{},204);
 	assert.equal((await call('/v1/leave-balances',worker.cookie)).body[0].reserved_days,0);
 	await call('/v1/requests',worker.cookie,leaveRequest);
+	const raceType=(await call('/v1/admin/organization/reference-data',admin.cookie,{...leaveTypeBody,name:'Concurrent leave',annual_days:1})).body;
+	await call('/v1/requests',worker.cookie,{...leaveRequest,starts_on:'2026-11-03',ends_on:'2026-11-03',leave_type_id:raceType.id},400);
+	const raceDates=sql(`SELECT string_agg(d::date::text,',' ORDER BY d) FROM (SELECT d FROM generate_series('${futureYear}-03-01'::date,'${futureYear}-03-15'::date,'1 day') d WHERE extract(isodow FROM d)<6 LIMIT 2) days`).split(',');
+	const raceResponses=await Promise.all(raceDates.map(date=>fetch(base+'/v1/requests',{method:'POST',headers:{cookie:admin.cookie,'content-type':'application/json',Origin:origin,...(process.env.API_INTERNAL_KEY?{'x-paspapan-service-key':process.env.API_INTERNAL_KEY}:{})},body:JSON.stringify({kind:'leave',starts_on:date,ends_on:date,reason:'Concurrent quota test',leave_type_id:raceType.id})})));
+	assert.deepEqual(raceResponses.map(response=>response.status).sort(),[200,400]);
+	assert.equal(sql(`SELECT sum(charged_leave_days) FROM workforce_requests WHERE company_id='${admin.company}' AND user_id='${admin.id}' AND leave_type_id='${raceType.id}' AND status IN ('pending_manager','pending_admin','approved')`),'1');
+	const overlapDate=sql(`SELECT d::date FROM generate_series('${futureYear}-04-01'::date,'${futureYear}-04-15'::date,'1 day') d WHERE extract(isodow FROM d)<6 LIMIT 1`);
+	const overlapRace=await Promise.all(['leave','wfh'].map(kind=>fetch(base+'/v1/requests',{method:'POST',headers:{cookie:admin.cookie,'content-type':'application/json',Origin:origin,...(process.env.API_INTERNAL_KEY?{'x-paspapan-service-key':process.env.API_INTERNAL_KEY}:{})},body:JSON.stringify({kind,starts_on:overlapDate,ends_on:overlapDate,reason:'Concurrent overlap test',...(kind==='leave'?{leave_type_id:leaveType.id}:{})})})));
+	assert.deepEqual(overlapRace.map(response=>response.status).sort(),[200,400]);
+	sql(`DELETE FROM workforce_requests WHERE company_id='${admin.company}' AND user_id='${admin.id}' AND reason='Concurrent overlap test'`);
+	sql(`DELETE FROM workforce_requests WHERE company_id='${admin.company}' AND leave_type_id='${raceType.id}'; DELETE FROM organization_reference_data WHERE company_id='${admin.company}' AND id='${raceType.id}'`);
 	const goalBody={user_id:employee.id,title:'Quarterly deliveries',unit:'deliveries',target:10,due_on:'2026-12-31'};
 	await call('/v1/admin/performance-goals',worker.cookie,goalBody,403);
 	await call('/v1/admin/performance-goals',admin.cookie,{...goalBody,user_id:foreign.id},400);
@@ -238,6 +562,42 @@ try {
 	await call('/v1/requests',worker.cookie,{kind:'attendance_correction',starts_on:'2026-01-05',ends_on:'2026-01-05',reason:'Locked payroll',corrected_check_in:'08:15',corrected_check_out:'17:10'},409);
 	const correction=(await call('/v1/requests',worker.cookie,{kind:'attendance_correction',starts_on:'2026-02-05',ends_on:'2026-02-05',reason:'Missed attendance capture',corrected_check_in:'08:15',corrected_check_out:'17:10'})).body;
 	for(const stage of ['manager','admin'])await call(`/v1/requests/${correction.id}/${stage}-decision`,admin.cookie,{decision:'approved',note:'Evidence checked'},204);
+	const ambiguousDate='2026-02-06', firstSession=crypto.randomUUID(), multiSecondSession=crypto.randomUUID();
+	sql(`INSERT INTO attendances(id,company_id,user_id,attendance_date,session_index,checked_in_at,checked_out_at) VALUES('${firstSession}','${admin.company}','${employee.id}','${ambiguousDate}',1,'2026-02-06 01:00+00','2026-02-06 02:00+00'),('${multiSecondSession}','${admin.company}','${employee.id}','${ambiguousDate}',2,'2026-02-06 03:00+00','2026-02-06 04:00+00')`);
+	assert.equal((await call(`/v1/attendance/history?date=${ambiguousDate}`,worker.cookie)).body.length,2);
+	assert.equal((await call(`/v1/attendance/history?date=${ambiguousDate}`,foreign.cookie)).body.length,0);
+	await call('/v1/attendance/history?date=2026-02-30',worker.cookie,undefined,400);
+	const multiBody={kind:'attendance_correction',starts_on:ambiguousDate,ends_on:ambiguousDate,reason:'Multiple sessions',corrected_check_in:'08:00',corrected_check_out:'11:00'};
+	await call('/v1/requests',worker.cookie,multiBody,400);
+	await call('/v1/requests',foreign.cookie,{...multiBody,attendance_session_id:firstSession},400);
+	const ambiguous=(await call('/v1/requests',worker.cookie,{...multiBody,attendance_session_id:firstSession})).body;
+	assert.equal(ambiguous.details.attendance_original.session_index,1);
+	assert.equal(ambiguous.details.attendance_original.check_in_local,'2026-02-06 08:00:00');
+	assert.equal(ambiguous.details.attendance_original.check_out_local,'2026-02-06 09:00:00');
+	assert.equal((await call('/v1/approvals',admin.cookie)).body.find((entry:any)=>entry.id===ambiguous.id).details.attendance_original.session_index,1);
+	await call(`/v1/requests/${ambiguous.id}/manager-decision`,admin.cookie,{decision:'approved'},204);
+	await call(`/v1/requests/${ambiguous.id}/admin-decision`,admin.cookie,{decision:'approved'},409);
+	assert.equal(sql(`SELECT status FROM workforce_requests WHERE id='${ambiguous.id}'`),'pending_admin');
+	const validMulti=(await call('/v1/requests',worker.cookie,{...multiBody,corrected_check_in:'08:15',corrected_check_out:'09:15',attendance_session_id:firstSession})).body;
+	await call(`/v1/requests/${validMulti.id}/manager-decision`,admin.cookie,{decision:'approved'},204);
+	sql(`UPDATE companies SET timezone='UTC' WHERE id='${admin.company}'`);
+	await call(`/v1/requests/${validMulti.id}/admin-decision`,admin.cookie,{decision:'approved'},204);
+	sql(`UPDATE companies SET timezone='Asia/Jakarta' WHERE id='${admin.company}'`);
+	assert.equal(sql(`SELECT to_char(checked_in_at AT TIME ZONE 'Asia/Jakarta','HH24:MI') FROM attendances WHERE id='${firstSession}'`),'08:15');
+	assert.equal(sql(`SELECT to_char(checked_in_at AT TIME ZONE 'Asia/Jakarta','HH24:MI') FROM attendances WHERE id='${multiSecondSession}'`),'10:00');
+	const staleCorrection=(await call('/v1/requests',worker.cookie,{...multiBody,corrected_check_out:'09:00',attendance_session_id:firstSession})).body;
+	await call(`/v1/requests/${staleCorrection.id}/manager-decision`,admin.cookie,{decision:'approved'},204);
+	sql(`UPDATE attendances SET checked_out_at=checked_out_at+interval '1 minute' WHERE id='${firstSession}'`);
+	await call(`/v1/requests/${staleCorrection.id}/admin-decision`,admin.cookie,{decision:'approved'},409);
+	const overnightId=crypto.randomUUID();
+	sql(`INSERT INTO attendances(id,company_id,user_id,attendance_date,session_index,checked_in_at,checked_out_at,attendance_timezone) SELECT '${overnightId}','${admin.company}','${employee.id}','2026-02-08',2,('2026-02-08 01:00'::timestamp AT TIME ZONE timezone),('2026-02-08 03:00'::timestamp AT TIME ZONE timezone),timezone FROM companies WHERE id='${admin.company}'`);
+	const overlapping=(await call('/v1/requests',worker.cookie,{kind:'attendance_correction',starts_on:'2026-02-07',ends_on:'2026-02-07',reason:'Overlapping overnight correction',corrected_check_in:'23:00',corrected_check_out:'02:00'})).body;
+	await call(`/v1/requests/${overlapping.id}/manager-decision`,admin.cookie,{decision:'approved'},204);
+	await call(`/v1/requests/${overlapping.id}/admin-decision`,admin.cookie,{decision:'approved'},409);
+	assert.equal(sql(`SELECT count(*) FROM attendances WHERE company_id='${admin.company}' AND user_id='${employee.id}' AND attendance_date='2026-02-07'`),'0');
+	const single=(await call('/v1/requests',worker.cookie,{kind:'attendance_correction',starts_on:'2026-02-08',ends_on:'2026-02-08',reason:'Correct non-first session',corrected_check_in:'02:00',corrected_check_out:'04:00'})).body;
+	for(const stage of ['manager','admin']) await call(`/v1/requests/${single.id}/${stage}-decision`,admin.cookie,{decision:'approved'},204);
+	assert.equal(sql(`SELECT session_index||':'||to_char(checked_in_at AT TIME ZONE attendance_timezone,'HH24:MI') FROM attendances WHERE id='${overnightId}'`),'2:02:00');
 	assert.equal(sql(`SELECT to_char(checked_in_at AT TIME ZONE 'Asia/Jakarta','HH24:MI')||'/'||to_char(checked_out_at AT TIME ZONE 'Asia/Jakarta','HH24:MI') FROM attendances WHERE company_id='${admin.company}' AND user_id='${employee.id}' AND attendance_date='2026-02-05'`),'08:15/17:10');
 	await call('/v1/requests',worker.cookie,{kind:'attendance_correction',starts_on:'2026-02-05',ends_on:'2026-02-05',reason:'Bad correction',corrected_check_in:'25:00',corrected_check_out:'08:00'},400);
 	const colleagueEmail=`${crypto.randomUUID()}@example.test`;
@@ -280,11 +640,26 @@ try {
 	assert.deepEqual(concurrent.map(response=>response.status).sort(),[200,409]);
 	assert.equal(sql(`SELECT count(*) FROM attendances WHERE company_id='${admin.company}' AND user_id='${employee.id}' AND checked_in_at IS NOT NULL AND checked_out_at IS NULL`),'1');
 	assert.equal(sql(`SELECT work_mode FROM attendances WHERE company_id='${admin.company}' AND user_id='${employee.id}' AND attendance_date='${today}'`),'wfh');
+	const todayPayroll=(await call('/v1/admin/payrolls',admin.cookie,{period_start:today,period_end:today,status:'draft',user_id:employee.id,gross_amount:1000,deduction_amount:0},201)).body;
+	let todayPeriod=(await call('/v1/payrolls',admin.cookie)).body.periods.find((p:any)=>p.id===todayPayroll.period_id);
+	await call('/v1/admin/payrolls',admin.cookie,{period_start:today,period_end:today,status:'published',version:todayPeriod.version},409);
 	await call('/v1/attendance/check-out',worker.cookie,{mode:'wfh',qr_token:'',latitude:0,longitude:0});
 	const secondSession = (await call('/v1/attendance/check-in',worker.cookie,{mode:'wfh',qr_token:'',latitude:0,longitude:0})).body;
 	assert.equal(secondSession.session_index, 2);
 	assert(secondSession.check_in_time);
 	await call('/v1/attendance/check-out',worker.cookie,{mode:'wfh',qr_token:'',latitude:0,longitude:0});
+	todayPeriod=(await call('/v1/payrolls',admin.cookie)).body.periods.find((p:any)=>p.id===todayPayroll.period_id);
+	const raceHeaders=(cookie:string)=>({cookie,Origin:origin,'content-type':'application/json',...(process.env.API_INTERNAL_KEY?{'x-paspapan-service-key':process.env.API_INTERNAL_KEY}:{})});
+	const [publishRace,checkinRace]=await Promise.all([
+		fetch(base+'/v1/admin/payrolls',{method:'POST',headers:raceHeaders(admin.cookie),body:JSON.stringify({period_start:today,period_end:today,status:'published',version:todayPeriod.version})}),
+		fetch(base+'/v1/attendance/check-in',{method:'POST',headers:raceHeaders(worker.cookie),body:JSON.stringify({mode:'wfh',qr_token:'',latitude:0,longitude:0})})
+	]);
+	assert([[201,409],[409,200]].some(([p,c])=>p===publishRace.status&&c===checkinRace.status));
+	if(checkinRace.status===200){
+		await call('/v1/attendance/check-out',worker.cookie,{mode:'wfh',qr_token:'',latitude:0,longitude:0});
+		await call('/v1/admin/payrolls',admin.cookie,{period_start:today,period_end:today,status:'published',version:todayPeriod.version},201);
+	}
+	await call('/v1/attendance/check-in',worker.cookie,{mode:'wfh',qr_token:'',latitude:0,longitude:0},409);
 	await call('/v1/attendance/check-in',foreign.cookie,{mode:'wfh',qr_token:'',latitude:0,longitude:0},403);
 	for(const kind of ['reimbursement','cash_advance']){
 		const financial=(await call('/v1/requests',worker.cookie,{kind,starts_on:today,ends_on:today,reason:'Finance ledger fixture',amount_cents:100000})).body;
@@ -486,7 +861,7 @@ try {
 } finally {
 	for (const company of companyIds) {
 		assert.match(company, /^[0-9a-f-]{36}$/);
-		sql(`BEGIN; UPDATE employee_profiles SET division_id=NULL,job_title_id=NULL WHERE company_id='${company}'; DELETE FROM biometric_profiles WHERE company_id='${company}'; DELETE FROM hr_checklists WHERE company_id='${company}'; DELETE FROM hr_document_requests WHERE company_id='${company}'; DELETE FROM performance_goals WHERE company_id='${company}'; DELETE FROM asset_assignments WHERE company_id='${company}'; DELETE FROM assets WHERE company_id='${company}'; DELETE FROM announcements WHERE company_id='${company}'; DELETE FROM payroll_records WHERE company_id='${company}'; DELETE FROM payroll_periods WHERE company_id='${company}'; DELETE FROM workforce_requests WHERE company_id='${company}'; DELETE FROM employee_leave_entitlements WHERE company_id='${company}'; DELETE FROM organization_reference_data WHERE company_id='${company}'; DELETE FROM audit_events WHERE company_id='${company}'; COMMIT;`);
+		sql(`BEGIN; DELETE FROM pos_stock_movements WHERE company_id='${company}'; DELETE FROM pos_sales WHERE company_id='${company}'; DELETE FROM pos_ledger_settings WHERE company_id='${company}'; DELETE FROM accounting_reconciliations WHERE company_id='${company}'; DELETE FROM accounting_journal_lines WHERE journal_id IN (SELECT id FROM accounting_journals WHERE company_id='${company}'); DELETE FROM legacy_payroll_imports WHERE company_id='${company}'; DELETE FROM legacy_attendance_imports WHERE company_id='${company}'; UPDATE employee_profiles SET division_id=NULL,job_title_id=NULL WHERE company_id='${company}'; DELETE FROM biometric_profiles WHERE company_id='${company}'; DELETE FROM hr_checklists WHERE company_id='${company}'; DELETE FROM hr_document_requests WHERE company_id='${company}'; DELETE FROM performance_goals WHERE company_id='${company}'; DELETE FROM asset_assignments WHERE company_id='${company}'; DELETE FROM assets WHERE company_id='${company}'; DELETE FROM announcements WHERE company_id='${company}'; DELETE FROM payroll_records WHERE company_id='${company}'; DELETE FROM payroll_periods WHERE company_id='${company}'; DELETE FROM workforce_requests WHERE company_id='${company}'; DELETE FROM employee_leave_entitlements WHERE company_id='${company}'; DELETE FROM organization_reference_data WHERE company_id='${company}'; DELETE FROM audit_events WHERE company_id='${company}'; COMMIT;`);
 		const tenantFiles=JSON.parse(sql(`SELECT COALESCE(json_agg(id),'[]') FROM private_files WHERE company_id='${company}'`));
 		const tenantCookie=company===companyIds[0]?adminCookie:foreignCookie;
 		for(const fileId of tenantFiles)await call(`/v1/files/${fileId}/delete`,tenantCookie,{},204);

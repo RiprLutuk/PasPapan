@@ -28,7 +28,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 			}
 		}
 
-		for (const name of ['cookie', 'content-type', 'accept', 'user-agent', 'idempotency-key']) {
+		for (const name of ['cookie', 'content-type', 'accept', 'user-agent', 'idempotency-key', 'last-event-id']) {
 			const value = event.request.headers.get(name);
 			if (value) headers.set(name, value);
 		}

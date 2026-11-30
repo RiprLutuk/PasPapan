@@ -54,6 +54,8 @@ test('offline navigation shows a public fallback; online HTML is never cached', 
     const offline = worker(false);
     await offline.lifecycle('install');
     assert.equal(await (await offline.fetch('/app/today', 'navigate')).text(), '/offline.html');
+    assert.equal(await (await offline.fetch('/app/scan', 'navigate')).text(), '/offline-scan.html');
+    assert.equal(await (await offline.fetch('/app/scan/', 'navigate')).text(), '/offline-scan.html');
     const online = worker();
     assert.equal(await (await online.fetch('/app/today', 'navigate')).text(), 'network');
     assert.equal(online.entries.size, 0);

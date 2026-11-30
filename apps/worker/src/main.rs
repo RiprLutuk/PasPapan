@@ -35,6 +35,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if let Err(err)=enqueue_due_reports(&pool).await { error!(error=%err,"failed to enqueue scheduled reports"); }
                 if let Err(err)=purge_expired_integrity_events(&pool).await { error!(error=%err,"failed to purge expired integrity events"); }
+                if let Err(err)=purge_expired_qr_history(&pool).await { error!(error=%err,"failed to purge expired QR evidence"); }
+                if let Err(err)=purge_collaboration_events(&pool).await { error!(error=%err,"failed to purge expired collaboration events"); }
                 if let Err(err) = process_pending_outbox(&pool, &mailer).await {
                     error!(error = %err, "failed to process outbox batch");
                 }
@@ -64,6 +66,23 @@ async fn purge_expired_integrity_events(pool: &PgPool) -> Result<u64, sqlx::Erro
     Ok(result.rows_affected())
 }
 
+async fn purge_expired_qr_history(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        "DELETE FROM attendance_qr_history WHERE valid_until < NOW() - INTERVAL '72 hours'",
+    )
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+async fn purge_collaboration_events(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    let result =
+        sqlx::query("DELETE FROM collaboration_events WHERE created_at < now()-interval '7 days'")
+            .execute(pool)
+            .await?;
+    Ok(result.rows_affected())
+}
+
 async fn enqueue_due_reports(pool: &PgPool) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     let rows=sqlx::query_as::<_,(Uuid,Uuid,String,String,String,String)>("SELECT id,company_id,report_key,format,frequency,recipient_email FROM report_schedules WHERE is_active AND next_run_at<=NOW() FOR UPDATE SKIP LOCKED").fetch_all(&mut *tx).await?;
@@ -80,44 +99,14 @@ async fn enqueue_due_reports(pool: &PgPool) -> Result<(), sqlx::Error> {
     tx.commit().await
 }
 
-fn pdf_escape(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('(', "\\(")
-        .replace(')', "\\)")
-}
-
-fn report_pdf(title: &str, lines: &[String]) -> Vec<u8> {
-    let mut text = format!(
-        "BT /F1 18 Tf 50 790 Td ({}) Tj /F1 10 Tf 0 -28 Td ",
-        pdf_escape(title)
-    );
-    for line in lines.iter().take(45) {
-        text.push_str(&format!("({}) Tj 0 -15 Td ", pdf_escape(line)));
-    }
-    text.push_str("ET");
-    let objects = ["<< /Type /Catalog /Pages 2 0 R >>".to_owned(), "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(), "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_owned(), "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(), format!("<< /Length {} >>\nstream\n{}\nendstream", text.len(), text)];
-    let mut output = b"%PDF-1.4\n".to_vec();
-    let mut offsets = Vec::new();
-    for (index, object) in objects.iter().enumerate() {
-        offsets.push(output.len());
-        output.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", index + 1, object).as_bytes());
-    }
-    let xref = output.len();
-    output.extend_from_slice(
-        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
-    );
-    for offset in offsets {
-        output.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
-    }
-    output.extend_from_slice(
-        format!(
-            "trailer << /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF",
-            objects.len() + 1
-        )
-        .as_bytes(),
-    );
-    output
+fn spreadsheet_csv_cell(value: &str) -> String {
+    let dangerous = value.starts_with(['\t', '\r', '\n'])
+        || value.trim_start().starts_with(['=', '+', '-', '@']);
+    format!(
+        "\"{}{}\"",
+        if dangerous { "'" } else { "" },
+        value.replace('"', "\"\"")
+    )
 }
 
 async fn scheduled_report_attachment(
@@ -126,29 +115,94 @@ async fn scheduled_report_attachment(
     key: &str,
     format: &str,
 ) -> Result<MailAttachment, sqlx::Error> {
-    let (header, lines) = match key {
-        "attendance" => ("employee,date,status", sqlx::query_scalar::<_, String>("SELECT concat(u.full_name, ',', a.attendance_date::text, ',', CASE WHEN a.checked_in_at IS NULL THEN 'not_checked_in' ELSE 'present' END) FROM attendances a JOIN users u ON u.id=a.user_id WHERE a.company_id=$1 ORDER BY a.attendance_date DESC LIMIT 1000").bind(company_id).fetch_all(pool).await?),
-        "payroll" => ("employee,period_end,net_amount", sqlx::query_scalar::<_, String>("SELECT concat(u.full_name, ',', p.period_end::text, ',', r.net_amount::text) FROM payroll_records r JOIN payroll_periods p ON p.id=r.period_id JOIN users u ON u.id=r.user_id WHERE r.company_id=$1 ORDER BY p.period_end DESC LIMIT 1000").bind(company_id).fetch_all(pool).await?),
-        "leave" => ("employee,starts_on,ends_on,status", sqlx::query_scalar::<_, String>("SELECT concat(u.full_name, ',', r.starts_on::text, ',', r.ends_on::text, ',', r.status) FROM workforce_requests r JOIN users u ON u.id=r.user_id WHERE r.company_id=$1 AND r.kind='leave' ORDER BY r.created_at DESC LIMIT 1000").bind(company_id).fetch_all(pool).await?),
-        _ => ("journal,date,account,debit,credit", sqlx::query_scalar::<_, String>("SELECT concat(j.number, ',', j.entry_date::text, ',', a.code, ',', l.debit_cents::text, ',', l.credit_cents::text) FROM accounting_journals j JOIN accounting_journal_lines l ON l.journal_id=j.id JOIN accounting_accounts a ON a.id=l.account_id WHERE j.company_id=$1 AND j.status='posted' ORDER BY j.entry_date DESC LIMIT 1000").bind(company_id).fetch_all(pool).await?),
+    let (header, values) = match key {
+        "pos" => ("receipt,created_at,status,payment_method,subtotal_cents,discount_cents,tax_cents,total_cents,cashier,refunded_at", sqlx::query_scalar::<_,serde_json::Value>("SELECT jsonb_build_array(p.receipt_number,p.created_at::text,p.status,p.payment_method,p.subtotal_cents::text,p.discount_cents::text,p.tax_cents::text,p.total_cents::text,COALESCE(u.full_name,''),COALESCE(p.refunded_at::text,'')) FROM pos_sales p LEFT JOIN users u ON u.id=p.cashier_id WHERE p.company_id=$1 ORDER BY p.created_at DESC,p.id DESC LIMIT 1001").bind(company_id).fetch_all(pool).await?),
+        "attendance" => {
+            let rows = sqlx::query_as::<_, paspapan_adapters::report_access::AttendanceExportRow>(paspapan_adapters::report_access::ATTENDANCE_EXPORT_SQL)
+                .bind(company_id).bind(1_001_i64).fetch_all(pool).await?;
+            (paspapan_adapters::report_access::ATTENDANCE_EXPORT_HEADER, rows.into_iter().map(|r| serde_json::json!([r.0,r.1,r.2,r.3,r.4,r.5,r.6])).collect())
+        },
+        "payroll" => {
+            let rows = sqlx::query_as::<_, paspapan_adapters::report_access::PayrollExportRow>(paspapan_adapters::report_access::PAYROLL_EXPORT_SQL)
+                .bind(company_id).bind(1_001_i64).fetch_all(pool).await?;
+            (paspapan_adapters::report_access::PAYROLL_EXPORT_HEADER, rows.into_iter().map(|r| serde_json::json!([r.0,r.1,r.2,r.3,r.4,r.5])).collect())
+        },
+        "leave" => ("employee,starts_on,ends_on,status", sqlx::query_scalar::<_,serde_json::Value>("SELECT jsonb_build_array(u.full_name,r.starts_on::text,r.ends_on::text,r.status) FROM workforce_requests r JOIN users u ON u.id=r.user_id WHERE r.company_id=$1 AND r.kind='leave' ORDER BY r.created_at DESC LIMIT 1001").bind(company_id).fetch_all(pool).await?),
+        _ => ("journal,date,account,debit,credit", sqlx::query_scalar::<_,serde_json::Value>("SELECT jsonb_build_array(j.number,j.entry_date::text,a.code,l.debit_cents::text,l.credit_cents::text) FROM accounting_journals j JOIN accounting_journal_lines l ON l.journal_id=j.id JOIN accounting_accounts a ON a.id=l.account_id WHERE j.company_id=$1 AND j.status='posted' ORDER BY j.entry_date DESC LIMIT 1001").bind(company_id).fetch_all(pool).await?),
     };
+    let mut rows: Vec<Vec<String>> = values
+        .into_iter()
+        .map(|value| {
+            value
+                .as_array()
+                .map(|row| {
+                    row.iter()
+                        .map(|cell| cell.as_str().unwrap_or("").to_owned())
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    let partial = rows.len() > 1_000;
+    rows.truncate(1_000);
+    let mut lines: Vec<String> = rows.iter().map(|row| row.join(" | ")).collect();
+    if partial {
+        lines.insert(
+            0,
+            "PARTIAL REPORT: only the newest 1,000 rows are included.".to_owned(),
+        );
+    }
+    let suffix = if partial { "-partial" } else { "" };
+
     if format == "pdf" {
         Ok(MailAttachment {
-            filename: format!("{key}-report.pdf"),
+            filename: format!("{key}-report{suffix}.pdf"),
             content_type: "application/pdf".to_owned(),
-            bytes: report_pdf(&format!("PasPapan {key} report"), &lines),
+            bytes: paspapan_adapters::pdf::render(&format!("PasPapan {key} report"), &lines),
         })
     } else {
         let mut content = String::from(header);
         content.push('\n');
-        content.push_str(&lines.join("\n"));
+        content.push_str(
+            &rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|value| spreadsheet_csv_cell(value))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
         content.push('\n');
         Ok(MailAttachment {
-            filename: format!("{key}-report.csv"),
+            filename: format!("{key}-report{suffix}.csv"),
             content_type: "text/csv; charset=utf-8".to_owned(),
             bytes: content.into_bytes(),
         })
     }
+}
+
+async fn report_schedule_authorized(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    schedule_id: Uuid,
+    company_id: Uuid,
+    key: &str,
+    format: &str,
+    email: &str,
+) -> Result<bool, sqlx::Error> {
+    // Keep the schedule locked through delivery: a successful pause cannot race a later send.
+    let exists=sqlx::query_scalar::<_,Uuid>("SELECT id FROM report_schedules WHERE id=$1 AND company_id=$2 AND is_active AND report_key=$3 AND format=$4 AND recipient_email=$5 FOR SHARE")
+        .bind(schedule_id).bind(company_id).bind(key).bind(format).bind(email).fetch_optional(&mut **tx).await?;
+    let Some(domain_permission) = paspapan_adapters::report_access::required_capability(key) else {
+        return Ok(false);
+    };
+    if exists.is_none() {
+        return Ok(false);
+    }
+    sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM report_schedules r JOIN company_memberships m ON m.company_id=r.company_id AND m.user_id=r.created_by JOIN users u ON u.id=m.user_id LEFT JOIN member_access a ON a.company_id=m.company_id AND a.user_id=m.user_id LEFT JOIN access_roles ar ON ar.company_id=a.company_id AND ar.id=a.role_id WHERE r.id=$1 AND r.company_id=$2 AND m.employment_status='active' AND u.status='active' AND (m.role='owner' OR (NOT ('admin.reports.view'=ANY(COALESCE(a.denies,'{}'::text[]))) AND ('admin.reports.view'=ANY(COALESCE(ar.permissions,'{}'::text[])) OR 'admin.reports.view'=ANY(COALESCE(a.grants,'{}'::text[])) OR (ar.id IS NULL AND m.role='admin')) AND NOT ($3=ANY(COALESCE(a.denies,'{}'::text[]))) AND ($3=ANY(COALESCE(ar.permissions,'{}'::text[])) OR $3=ANY(COALESCE(a.grants,'{}'::text[])) OR (ar.id IS NULL AND m.role='admin')))))")
+        .bind(schedule_id).bind(company_id).bind(domain_permission).fetch_one(&mut **tx).await
 }
 
 async fn process_pending_outbox(pool: &PgPool, mailer: &Mailer) -> Result<usize, sqlx::Error> {
@@ -265,8 +319,34 @@ async fn process_pending_outbox(pool: &PgPool, mailer: &Mailer) -> Result<usize,
                     .and_then(Value::as_str)
                     .unwrap_or("csv");
                 let url = format!("{app_url}/admin/reports");
-                let attachment = scheduled_report_attachment(pool, company_id, key, format).await?;
-                mailer.send(&MailMessage{to_name:"Report recipient".to_owned(),to_address:email.to_owned(),subject:format!("PasPapan {key} report"),text_body:format!("Laporan {key} format {format} terlampir. Arsip dan jadwal dapat dikelola di: {url}"),html_body:format!("<p>Laporan <strong>{key}</strong> format <strong>{format}</strong> terlampir.</p><p><a href=\"{url}\">Buka Reports</a></p>"),attachments:vec![attachment]}).await
+                // Recheck the current schedule and creator permissions immediately before delivery.
+                let schedule_id = payload
+                    .get("schedule_id")
+                    .and_then(Value::as_str)
+                    .and_then(|v| Uuid::parse_str(v).ok());
+                let authorized = if let Some(schedule_id) = schedule_id {
+                    report_schedule_authorized(&mut tx, schedule_id, company_id, key, format, email)
+                        .await?
+                } else {
+                    false
+                };
+                if !authorized {
+                    warn!(event_id=%id, "scheduled report skipped because access was revoked or schedule changed");
+                    Ok(paspapan_adapters::mailer::MailDeliveryReceipt {
+                        driver: mailer.driver_name(),
+                        message_id: format!("report-access-revoked-{id}"),
+                        spool_path: None,
+                    })
+                } else {
+                    let attachment =
+                        scheduled_report_attachment(pool, company_id, key, format).await?;
+                    let notice = if attachment.filename.contains("-partial.") {
+                        " PERHATIAN: laporan terpotong, hanya 1.000 baris terbaru yang disertakan."
+                    } else {
+                        ""
+                    };
+                    mailer.send(&MailMessage{to_name:"Report recipient".to_owned(),to_address:email.to_owned(),subject:format!("PasPapan {key} report"),text_body:format!("Laporan {key} format {format} terlampir.{notice} Arsip dan jadwal dapat dikelola di: {url}"),html_body:format!("<p>Laporan <strong>{key}</strong> format <strong>{format}</strong> terlampir.{notice}</p><p><a href=\"{url}\">Buka Reports</a></p>"),attachments:vec![attachment]}).await
+                }
             }
             _ => Ok(paspapan_adapters::mailer::MailDeliveryReceipt {
                 driver: mailer.driver_name(),
@@ -304,4 +384,275 @@ async fn process_pending_outbox(pool: &PgPool, mailer: &Mailer) -> Result<usize,
 
     tx.commit().await?;
     Ok(processed)
+}
+
+#[cfg(test)]
+mod report_csv_tests {
+    use super::spreadsheet_csv_cell;
+    #[tokio::test]
+    #[ignore = "requires isolated local TEST_REPORT_DATABASE_URL"]
+    async fn scheduled_attendance_csv_preserves_cells_and_tenant_scope() {
+        let url = std::env::var("TEST_REPORT_DATABASE_URL").expect("test database URL");
+        assert!(
+            url.starts_with("postgresql://")
+                && url.contains("@127.0.0.1:")
+                && url.ends_with("/paspapan_rewrite")
+        );
+        let pool = paspapan_adapters::connect(&url).await.unwrap();
+        let company = uuid::Uuid::now_v7();
+        let user = uuid::Uuid::now_v7();
+        sqlx::query("INSERT INTO companies(id,name,slug) VALUES($1,'CSV fixture',$2)")
+            .bind(company)
+            .bind(format!("csv-fixture-{company}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO users(id,email,password_hash,full_name) VALUES($1,$2,'fixture','  =SUM(1,2)')").bind(user).bind(format!("{user}@example.test")).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO company_memberships(company_id,user_id,role) VALUES($1,$2,'employee')",
+        )
+        .bind(company)
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO attendances(id,company_id,user_id,attendance_date,checked_in_at) VALUES($1,$2,$3,current_date,now())").bind(uuid::Uuid::now_v7()).bind(company).bind(user).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO legacy_attendance_imports(company_id,source_label,source_company_id,source_attendance_id,source_user_id,user_id,source_timezone,source_record) VALUES($1,'fixture',1,'sick-1','legacy-user',$2,'Asia/Jakarta',jsonb_build_object('date','2025-01-02','status','sick','note','=unsafe note'))").bind(company).bind(user).execute(&pool).await.unwrap();
+        let attachment = super::scheduled_report_attachment(&pool, company, "attendance", "csv")
+            .await
+            .unwrap();
+        let payroll = uuid::Uuid::now_v7();
+        sqlx::query("INSERT INTO payroll_periods(id,company_id,period_start,period_end,status) VALUES($1,$2,'2025-01-01','2025-01-31','draft')").bind(payroll).bind(company).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO payroll_records(id,period_id,company_id,user_id,gross_amount,deduction_amount) VALUES($1,$2,$3,$4,1000,100)").bind(uuid::Uuid::now_v7()).bind(payroll).bind(company).bind(user).execute(&pool).await.unwrap();
+        let payroll_attachment =
+            super::scheduled_report_attachment(&pool, company, "payroll", "csv")
+                .await
+                .unwrap();
+        let payroll_text = String::from_utf8(payroll_attachment.bytes).unwrap();
+        assert!(payroll_text.starts_with(paspapan_adapters::report_access::PAYROLL_EXPORT_HEADER));
+        assert!(payroll_text.contains("\"2025-01-01\",\"2025-01-31\",\"draft\",\"900.00\""));
+        let foreign_payroll =
+            super::scheduled_report_attachment(&pool, uuid::Uuid::now_v7(), "payroll", "csv")
+                .await
+                .unwrap();
+        assert!(
+            !String::from_utf8(foreign_payroll.bytes)
+                .unwrap()
+                .contains("900.00")
+        );
+        let foreign =
+            super::scheduled_report_attachment(&pool, uuid::Uuid::now_v7(), "attendance", "csv")
+                .await
+                .unwrap();
+        let sale = uuid::Uuid::now_v7();
+        sqlx::query("INSERT INTO pos_sales(id,company_id,receipt_number,status,subtotal_cents,discount_cents,tax_cents,total_cents,payment_method,cashier_id) VALUES($1,$2,'POS-FIXTURE','refunded',500,0,0,500,'cash',$3)").bind(sale).bind(company).bind(user).execute(&pool).await.unwrap();
+        let pos_csv = super::scheduled_report_attachment(&pool, company, "pos", "csv")
+            .await
+            .unwrap();
+        let pos_pdf = super::scheduled_report_attachment(&pool, company, "pos", "pdf")
+            .await
+            .unwrap();
+        let pos_text = String::from_utf8(pos_csv.bytes).unwrap();
+        assert!(
+            pos_text.contains("POS-FIXTURE")
+                && pos_text.contains("\"refunded\"")
+                && pos_text.contains("\"'  =SUM(1,2)\"")
+        );
+        assert!(pos_pdf.bytes.starts_with(b"%PDF-1.4"));
+        sqlx::query("INSERT INTO pos_sales(id,company_id,receipt_number,total_cents,payment_method) SELECT gen_random_uuid(),$1,'LIMIT-'||n,0,'cash' FROM generate_series(1,1001) n").bind(company).execute(&pool).await.unwrap();
+        let partial_csv = super::scheduled_report_attachment(&pool, company, "pos", "csv")
+            .await
+            .unwrap();
+        assert_eq!(partial_csv.filename, "pos-report-partial.csv");
+        assert_eq!(
+            String::from_utf8(partial_csv.bytes)
+                .unwrap()
+                .lines()
+                .count(),
+            1001
+        );
+        let partial_pdf = super::scheduled_report_attachment(&pool, company, "pos", "pdf")
+            .await
+            .unwrap();
+        assert_eq!(partial_pdf.filename, "pos-report-partial.pdf");
+        sqlx::query("DELETE FROM pos_sales WHERE company_id=$1 AND receipt_number LIKE 'LIMIT-%'")
+            .bind(company)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let schedule = uuid::Uuid::now_v7();
+        sqlx::query("INSERT INTO report_schedules(id,company_id,report_key,format,frequency,recipient_email,created_by) VALUES($1,$2,'pos','csv','daily','test@example.test',$3)").bind(schedule).bind(company).bind(user).execute(&pool).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        assert!(
+            !super::report_schedule_authorized(
+                &mut tx,
+                schedule,
+                company,
+                "pos",
+                "csv",
+                "test@example.test"
+            )
+            .await
+            .unwrap()
+        );
+        sqlx::query("INSERT INTO member_access(company_id,user_id,grants) VALUES($1,$2,ARRAY['admin.pos.manage','admin.reports.view'])").bind(company).bind(user).execute(&mut *tx).await.unwrap();
+        assert!(
+            super::report_schedule_authorized(
+                &mut tx,
+                schedule,
+                company,
+                "pos",
+                "csv",
+                "test@example.test"
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            !super::report_schedule_authorized(
+                &mut tx,
+                schedule,
+                company,
+                "pos",
+                "csv",
+                "other@example.test"
+            )
+            .await
+            .unwrap()
+        );
+        sqlx::query("UPDATE member_access SET denies=ARRAY['admin.pos.manage'] WHERE company_id=$1 AND user_id=$2").bind(company).bind(user).execute(&mut *tx).await.unwrap();
+        assert!(
+            !super::report_schedule_authorized(
+                &mut tx,
+                schedule,
+                company,
+                "pos",
+                "csv",
+                "test@example.test"
+            )
+            .await
+            .unwrap()
+        );
+        sqlx::query("UPDATE report_schedules SET report_key='payroll' WHERE id=$1")
+            .bind(schedule)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(
+            !super::report_schedule_authorized(
+                &mut tx,
+                schedule,
+                company,
+                "payroll",
+                "csv",
+                "test@example.test"
+            )
+            .await
+            .unwrap()
+        );
+        sqlx::query("UPDATE member_access SET grants=array_append(grants,'admin.payroll.view') WHERE company_id=$1 AND user_id=$2").bind(company).bind(user).execute(&mut *tx).await.unwrap();
+        assert!(
+            super::report_schedule_authorized(
+                &mut tx,
+                schedule,
+                company,
+                "payroll",
+                "csv",
+                "test@example.test"
+            )
+            .await
+            .unwrap()
+        );
+        sqlx::query("UPDATE member_access SET denies=ARRAY['admin.payroll.view'] WHERE company_id=$1 AND user_id=$2").bind(company).bind(user).execute(&mut *tx).await.unwrap();
+        assert!(
+            !super::report_schedule_authorized(
+                &mut tx,
+                schedule,
+                company,
+                "payroll",
+                "csv",
+                "test@example.test"
+            )
+            .await
+            .unwrap()
+        );
+        sqlx::query("UPDATE member_access SET denies=ARRAY['admin.reports.view'] WHERE company_id=$1 AND user_id=$2").bind(company).bind(user).execute(&mut *tx).await.unwrap();
+        assert!(
+            !super::report_schedule_authorized(
+                &mut tx,
+                schedule,
+                company,
+                "payroll",
+                "csv",
+                "test@example.test"
+            )
+            .await
+            .unwrap()
+        );
+        sqlx::query("UPDATE member_access SET denies='{}' WHERE company_id=$1 AND user_id=$2")
+            .bind(company)
+            .bind(user)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE report_schedules SET is_active=false WHERE id=$1")
+            .bind(schedule)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(
+            !super::report_schedule_authorized(
+                &mut tx,
+                schedule,
+                company,
+                "payroll",
+                "csv",
+                "test@example.test"
+            )
+            .await
+            .unwrap()
+        );
+        tx.rollback().await.unwrap();
+        sqlx::query("DELETE FROM report_schedules WHERE id=$1")
+            .bind(schedule)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM legacy_attendance_imports WHERE company_id=$1")
+            .bind(company)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM payroll_records WHERE company_id=$1")
+            .bind(company)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM payroll_periods WHERE company_id=$1")
+            .bind(company)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM companies WHERE id=$1")
+            .bind(company)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM users WHERE id=$1")
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let contents = String::from_utf8(attachment.bytes).unwrap();
+        assert!(contents.starts_with(paspapan_adapters::report_access::ATTENDANCE_EXPORT_HEADER));
+        assert!(contents.contains("\"'  =SUM(1,2)\""));
+        assert!(contents.contains("\"2025-01-02\",\"\",\"\",\"sick\",\"'=unsafe note\""));
+        assert!(!String::from_utf8(foreign.bytes).unwrap().contains("SUM"));
+    }
+
+    #[test]
+    fn scheduled_exports_escape_formulas_and_quotes() {
+        assert_eq!(spreadsheet_csv_cell("  =SUM(1,2)"), "\"'  =SUM(1,2)\"");
+        assert_eq!(spreadsheet_csv_cell("Alice, \"A\""), "\"Alice, \"\"A\"\"\"");
+    }
 }

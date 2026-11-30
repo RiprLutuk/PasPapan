@@ -2,6 +2,12 @@ import { getLocale } from './paraglide/runtime.js';
 
 const english: Record<string, string> = {
 	'Kode sumber': 'Source code',
+	'Sakit': 'Sick',
+	'Tidak hadir': 'Absent',
+	'Terlambat': 'Late',
+	'catatan': 'records',
+	'Catatan migrasi': 'Migrated record',
+	'Perlu tinjauan': 'Needs review',
 	"Mulai dari kosong": "Start from scratch",
 	"Template bawaan": "Starter templates",
 	"Template perusahaan": "Company templates",
@@ -1423,6 +1429,9 @@ Object.assign(english, {
   "Penghasilan": "Earnings",
   "Pilih dasar dan metode perhitungan setiap aturan. Tarif BPJS dan pajak harus disetujui perusahaan sebelum digunakan.": "Choose the basis and calculation method for each rule. Company approval is required for BPJS and tax rates before use.",
   "Gaji pokok": "Base salary",
+  "Tunjangan": "Allowances",
+  "Arsip payroll": "Payroll archive",
+  "Arsip historis hanya untuk dibaca dan tidak termasuk ekspor bank.": "Historical records are read-only and excluded from bank exports.",
   "Tukar shift": "Swap shifts",
   "Koreksi": "Correction",
   "Segarkan": "Refresh",

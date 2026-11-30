@@ -56,6 +56,7 @@ mod people;
 mod performance;
 mod performance_cycles;
 mod pos;
+mod pos_ledger;
 mod providers;
 mod reports;
 mod request_effects;
@@ -77,6 +78,7 @@ struct AppState {
     storage: paspapan_adapters::storage::ObjectStorage,
     mailer: paspapan_adapters::mailer::Mailer,
     traffic: traffic::Traffic,
+    collaboration_events: tokio::sync::broadcast::Sender<(Uuid, Uuid)>,
 }
 
 enum ApiError {
@@ -167,6 +169,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let (collaboration_events, _) = tokio::sync::broadcast::channel(256);
+    let listener_sender = collaboration_events.clone();
+    let listener_url = database_url.clone();
+    tokio::spawn(async move {
+        loop {
+            match sqlx::postgres::PgListener::connect(&listener_url).await {
+                Ok(mut listener) => {
+                    if listener.listen("paspapan_collaboration").await.is_ok() {
+                        while let Ok(notification) = listener.recv().await {
+                            if let Ok(value) =
+                                serde_json::from_str::<serde_json::Value>(notification.payload())
+                                && let (Some(company), Some(thread)) = (
+                                    value["company_id"]
+                                        .as_str()
+                                        .and_then(|v| Uuid::parse_str(v).ok()),
+                                    value["thread_id"]
+                                        .as_str()
+                                        .and_then(|v| Uuid::parse_str(v).ok()),
+                                )
+                            {
+                                let _ = listener_sender.send((company, thread));
+                            }
+                        }
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "collaboration listener disconnected"),
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+
     let state = AppState {
         pool,
         app_origin,
@@ -176,6 +209,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         storage,
         mailer,
         traffic: traffic::Traffic::default(),
+        collaboration_events,
     };
 
     let app = Router::new()
@@ -486,12 +520,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .route("/v1/admin/pos", get(pos::list).post(pos::sale))
         .route("/v1/admin/pos/products", post(pos::product))
+        .route(
+            "/v1/admin/pos/ledger-settings",
+            get(pos_ledger::get).post(pos_ledger::save),
+        )
+        .route("/v1/admin/pos/products/{id}", post(pos::update_product))
+        .route(
+            "/v1/admin/pos/products/{id}/stock-adjustments",
+            post(pos::adjust_stock),
+        )
         .route("/v1/admin/pos/sales/{id}/refund", post(pos::refund))
         .route(
             "/v1/admin/pos/sales/{id}/receipt/pdf",
             get(pos::receipt_pdf),
         )
         .route("/v1/reports/attendance.csv", get(reports::attendance_csv))
+        .route("/v1/reports/pos.csv", get(reports::pos_csv))
         .route("/v1/reports/payroll.csv", get(reports::payroll_csv))
         .route("/v1/reports/leave.csv", get(reports::leave_csv))
         .route("/v1/reports/accounting.csv", get(reports::accounting_csv))
@@ -500,9 +544,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/v1/reports/schedules",
             get(reports::schedules).post(reports::create_schedule),
         )
+        .route(
+            "/v1/reports/schedules/{id}/status",
+            post(reports::set_schedule_status),
+        )
         .route("/v1/devices/sync/register", post(device_sync::register))
         .route("/v1/devices/sync/mutations", post(device_sync::mutate))
         .route("/v1/devices/sync/media", post(device_sync::queue_media))
+        .route(
+            "/v1/admin/attendance/offline-evidence",
+            get(device_sync::list_offline_attendance_admin),
+        )
+        .route(
+            "/v1/admin/attendance/offline-evidence/{id}/review",
+            post(device_sync::review_offline_attendance),
+        )
+        .route(
+            "/v1/devices/sync/offline-attendance",
+            get(device_sync::list_offline_attendance).post(device_sync::offline_attendance),
+        )
         .route("/v1/forms", get(custom_forms::mine))
         .route("/v1/forms/{id}/submissions", post(custom_forms::submit))
         .route(
@@ -1088,6 +1148,7 @@ async fn check_in(
         return Err(ApiError::BadRequest("invalid location accuracy"));
     }
     let mut transaction = state.pool.begin().await.map_err(database_error)?;
+    people::lock_company(&mut transaction, context.company_id).await?;
     // Serialize the open-session check with other check-ins for this employee.
     sqlx::query("SELECT user_id FROM company_memberships WHERE company_id=$1 AND user_id=$2 FOR NO KEY UPDATE")
         .bind(context.company_id)
@@ -1095,6 +1156,13 @@ async fn check_in(
         .execute(&mut *transaction)
         .await
         .map_err(database_error)?;
+    let payroll_locked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM payroll_periods p JOIN companies c ON c.id=p.company_id WHERE p.company_id=$1 AND p.status IN ('published','closed') AND (now() AT TIME ZONE c.timezone)::date BETWEEN p.period_start AND p.period_end)")
+        .bind(context.company_id).fetch_one(&mut *transaction).await.map_err(database_error)?;
+    if payroll_locked {
+        return Err(ApiError::Conflict(
+            "attendance date is locked by published payroll",
+        ));
+    }
     // Never open a second workday on top of a forgotten checkout. The employee
     // must first complete the eligible overnight checkout or submit a reviewed
     // correction, keeping payroll hours and audit history trustworthy.
@@ -1207,6 +1275,7 @@ async fn check_out(
         return Err(ApiError::BadRequest("invalid location accuracy"));
     }
     let mut transaction = state.pool.begin().await.map_err(database_error)?;
+    people::lock_company(&mut transaction, context.company_id).await?;
     let eligible = sqlx::query_as::<_, (Uuid, String, serde_json::Value)>(
         "SELECT a.id, a.attendance_date::text, a.check_in_policy_snapshot FROM attendances a \
              JOIN companies c ON c.id=a.company_id \
@@ -1228,6 +1297,13 @@ async fn check_out(
             "no eligible open attendance; submit an attendance correction for a missed check-out",
         ));
     };
+    let payroll_locked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM payroll_periods WHERE company_id=$1 AND status IN ('published','closed') AND $2::text::date BETWEEN period_start AND period_end)")
+        .bind(context.company_id).bind(&attendance_date).fetch_one(&mut *transaction).await.map_err(database_error)?;
+    if payroll_locked {
+        return Err(ApiError::Conflict(
+            "attendance date is locked by published payroll",
+        ));
+    }
     let (location_id, used_recovery) = attendance_policy::validate_checkout(
         &mut transaction,
         &context,
@@ -1686,13 +1762,23 @@ async fn create_request(
     let id = Uuid::now_v7();
     let mut transaction = state.pool.begin().await.map_err(database_error)?;
     let mut details = request_effects::prepare(&mut transaction, &context, &request).await?;
+    if matches!(request.kind.as_str(), "leave" | "wfh") {
+        people::lock_company(&mut transaction, context.company_id).await?;
+        let overlaps: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workforce_requests WHERE company_id=$1 AND user_id=$2 AND kind IN ('leave','wfh') AND status IN ('pending_manager','pending_admin','approved') AND starts_on <= $4::date AND ends_on >= $3::date)")
+            .bind(context.company_id).bind(context.user_id).bind(&request.starts_on).bind(&request.ends_on)
+            .fetch_one(&mut *transaction).await.map_err(database_error)?;
+        if overlaps {
+            return Err(ApiError::BadRequest(
+                "dates overlap an existing leave or remote-work request",
+            ));
+        }
+    }
     let charged_days = if request.kind == "leave" {
         if request.starts_on.get(..4) != request.ends_on.get(..4) {
             return Err(ApiError::BadRequest(
                 "split leave requests across calendar years",
             ));
         }
-        people::lock_company(&mut transaction, context.company_id).await?;
         let days = sqlx::query_scalar::<_, i64>("SELECT leave_charge_days($1,$2::date,$3::date)")
             .bind(context.company_id)
             .bind(&request.starts_on)
@@ -2171,31 +2257,51 @@ async fn my_schedule(
     )))
 }
 
+#[derive(serde::Deserialize)]
+struct AttendanceHistoryQuery {
+    month: Option<String>,
+    date: Option<String>,
+}
+
 async fn attendance_history(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
+    Query(query): Query<AttendanceHistoryQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let context = authenticated_context(&state.pool, &headers).await?;
-    let rows = sqlx::query_as::<_, (Uuid, String, Option<String>, Option<String>, bool)>(
-        "SELECT a.id, a.attendance_date::text,
-        to_char(a.checked_in_at AT TIME ZONE c.timezone, 'HH24:MI:SS'),
-        to_char(a.checked_out_at AT TIME ZONE c.timezone, 'HH24:MI:SS'),
-        COALESCE((a.checked_out_at AT TIME ZONE c.timezone)::date > a.attendance_date, false)
-        FROM attendances a JOIN companies c ON c.id=a.company_id
-        WHERE a.company_id=$1 AND a.user_id=$2 ORDER BY a.attendance_date DESC LIMIT 100",
+    let month = query.month.unwrap_or_default();
+    if !month.is_empty() && !is_month(&month) {
+        return Err(ApiError::BadRequest("invalid attendance month"));
+    }
+    let date = query.date.unwrap_or_default();
+    if !date.is_empty() && !is_date(&date) {
+        return Err(ApiError::BadRequest("invalid attendance date"));
+    }
+    let rows = sqlx::query_scalar::<_, serde_json::Value>(
+        "WITH history AS (
+          SELECT a.id::text AS id,a.attendance_date::text AS date,
+            to_char(a.checked_in_at AT TIME ZONE COALESCE(a.attendance_timezone,c.timezone),'HH24:MI:SS') AS checked_in_at,
+            to_char(a.checked_out_at AT TIME ZONE COALESCE(a.attendance_timezone,c.timezone),'HH24:MI:SS') AS checked_out_at,
+            COALESCE((a.checked_out_at AT TIME ZONE COALESCE(a.attendance_timezone,c.timezone))::date>a.attendance_date,false) AS checkout_next_day,
+            l.source_record->>'status' AS legacy_status,l.source_record->>'note' AS legacy_note
+          FROM attendances a JOIN companies c ON c.id=a.company_id
+          LEFT JOIN legacy_attendance_imports l ON l.company_id=a.company_id AND l.attendance_id=a.id
+          WHERE a.company_id=$1 AND a.user_id=$2
+          UNION ALL
+          SELECT 'legacy:'||l.source_label||':'||l.source_company_id::text||':'||l.source_attendance_id,
+            l.source_record->>'date',NULL::text,NULL::text,false,l.source_record->>'status',l.source_record->>'note'
+          FROM legacy_attendance_imports l WHERE l.company_id=$1 AND l.user_id=$2 AND l.attendance_id IS NULL
+        ) SELECT jsonb_build_object('id',id,'date',date,'checked_in_at',checked_in_at,'checked_out_at',checked_out_at,'checkout_next_day',checkout_next_day,'legacy_status',legacy_status,'legacy_note',legacy_note)
+          FROM history WHERE ($3='' OR date LIKE ($3||'%')) AND ($4='' OR date=$4) ORDER BY date DESC,id DESC LIMIT 200",
     )
     .bind(context.company_id)
     .bind(context.user_id)
+    .bind(month)
+    .bind(date)
     .fetch_all(&state.pool)
     .await
     .map_err(database_error)?;
-    Ok(Json(serde_json::json!(
-        rows.into_iter()
-            .map(|r| serde_json::json!({
-                "id":r.0, "date":r.1, "checked_in_at":r.2, "checked_out_at":r.3, "checkout_next_day":r.4
-            }))
-            .collect::<Vec<_>>()
-    )))
+    Ok(Json(serde_json::json!(rows)))
 }
 
 async fn my_notifications(

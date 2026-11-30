@@ -3,6 +3,8 @@
 	import type { Html5Qrcode as Html5QrCodeInstance } from 'html5-qrcode';
 	import type * as Leaflet from 'leaflet';
 	import { request, checkIn, checkOut, todayAttendance, type TodayAttendance } from '../../../lib/api';
+	import { workSession } from '../../../lib/session';
+	import { prepareOfflineDevice, pendingOfflineScans, saveOfflineScan, syncOfflineScans, discardOfflineScan, type OfflineScan } from '../../../lib/offline-attendance';
 	import Icon from '../../../lib/Icon.svelte';
 	import { localeTag, uiText as t } from '../../../lib/i18n';
 	import 'leaflet/dist/leaflet.css';
@@ -15,6 +17,27 @@
 		updatedAt: Date;
 	};
 
+	const session = workSession();
+	let offlineMode = $state(false), offlineAction = $state<'check_in'|'check_out'>('check_in');
+	let offlineScans = $state<OfflineScan[]>([]), offlineError = $state(''), offlineBusy = $state(false), scannedAt = $state('');
+	async function reloadOffline() { if(session.current) offlineScans=await pendingOfflineScans(session.current); }
+	async function prepareAndSync() {
+		const current=session.current;if(!current || !navigator.onLine || offlineBusy)return;
+		offlineBusy=true;offlineError='';
+		try { await prepareOfflineDevice(current); await syncOfflineScans(current,()=>session.current?.user.id===current.user.id && session.current?.company.id===current.company.id); await reloadOffline(); }
+		catch(cause){offlineError=cause instanceof Error?cause.message:'Sinkronisasi belum berhasil.';}
+		finally {offlineBusy=false;}
+	}
+	async function queueOffline() {
+		if(!session.current||!location||!result||!scannedAt||offlineBusy)return;
+		if(!isRecentLocation(location)||Date.now()-Date.parse(scannedAt)>15000){offlineError='Perbarui lokasi dan pindai ulang QR sebelum menyimpan.';return;}
+		offlineBusy=true;offlineError='';
+		try {await saveOfflineScan(session.current,{action:offlineAction,captured_at:scannedAt,latitude:location.latitude,longitude:location.longitude,accuracy_meters:location.accuracy,qr_token:result});await reloadOffline();result='';scannedAt='';notice='Bukti disimpan di perangkat dan menunggu sinkronisasi serta tinjauan.';}
+		catch(cause){offlineError=cause instanceof Error?cause.message:'Bukti tidak dapat disimpan.';}
+		finally{offlineBusy=false;}
+		if(navigator.onLine)void prepareAndSync();
+	}
+	async function discardScan(id:string){if(!session.current||!confirm('Hapus bukti yang belum tersinkron dari perangkat ini?'))return;await discardOfflineScan(session.current,id);await reloadOffline();}
 	let scannerElement = $state<HTMLDivElement>();
 	let mapElement = $state<HTMLDivElement>();
 	let scanner: Html5QrCodeInstance | null = null;
@@ -178,7 +201,7 @@
 	}
 
 	async function startScan() {
-		if (starting || scanning || checkedOut || loadingAttendance || !scannerElement) return;
+		if (starting || scanning || (checkedOut && !offlineMode) || loadingAttendance || !scannerElement) return;
 		cameraError = '';
 		error = '';
 		result = '';
@@ -207,6 +230,7 @@
 					return;
 				}
 				result = token;
+				scannedAt = new Date().toISOString();
 				void stopScan();
 			};
 			const instance = createScanner();
@@ -313,6 +337,7 @@
 			return;
 		}
 		result = candidate;
+		scannedAt = new Date().toISOString();
 		error = '';
 		cameraError = '';
 		notice = '';
@@ -364,8 +389,11 @@
 	onMount(() => {
 		let active = true;
 		void prepareAttendancePage(() => active);
+		void reloadOffline().then(prepareAndSync).catch(cause=>offlineError=cause instanceof Error?cause.message:'Penyimpanan offline tidak tersedia.');
+		window.addEventListener('online',prepareAndSync);
 		return () => {
 			active = false;
+			window.removeEventListener('online',prepareAndSync);
 			locationRequestSequence++;
 			cancelLocationWatch?.();
 			cancelLocationWatch = null;
@@ -381,6 +409,14 @@
 <svelte:head><title>Scan QR · PasPapan</title></svelte:head>
 
 <main id="main-content" class="workspace-page scan-page" tabindex="-1">
+	<section class="panel scanner-card" aria-label="Presensi offline">
+		<strong>Presensi saat koneksi terputus</strong><p>Siapkan perangkat saat online dan biarkan halaman ini terbuka. Bukti dikirim saat koneksi kembali dan harus ditinjau sebelum menjadi presensi.</p>
+		<label><input type="checkbox" bind:checked={offlineMode} onchange={()=>{result='';scannedAt='';}} /> Simpan bukti offline untuk ditinjau</label>
+		{#if offlineMode}<label>Jenis bukti<select bind:value={offlineAction}><option value="check_in">Masuk</option><option value="check_out">Pulang</option></select></label>{/if}
+		{#if offlineError}<p role="alert">{offlineError}</p>{/if}
+		{#each offlineScans as item (item.id)}<p>{item.action==='check_in'?'Masuk':'Pulang'} · {new Date(item.captured_at).toLocaleString(localeTag())} · {item.error??'Menunggu sinkronisasi'} <button class="quiet" disabled={offlineBusy} onclick={()=>void discardScan(item.id)}>Hapus</button></p>{/each}
+		<button class="quiet" disabled={offlineBusy || !offlineScans.length} onclick={()=>void prepareAndSync()}>Sinkronkan bukti</button>
+	</section>
 	{#if loadingAttendance}
 		<p class="loading-state" role="status">{t('Memuat absensi…')}</p>
 	{:else if attendanceError}
@@ -388,11 +424,11 @@
 	{:else if attendance?.requires_correction}
 		<header class="scan-heading"><h1>{t('Checkout tertinggal')}</h1><a href="/app/today">{t('Hari ini')}</a></header>
 		<section class="panel completed-state"><Icon name="clock" size={20} /><strong>Presensi {attendance.correction_date ?? ''} belum memiliki jam pulang.</strong><p>Ajukan koreksi absensi agar reviewer dapat menetapkan jam pulang yang benar.</p><a class="button-link" href={`/app/requests?kind=attendance_correction&new=1&date=${attendance.correction_date ?? ''}`}>Ajukan koreksi</a></section>
-	{:else if checkedOut}
+	{:else if checkedOut && !offlineMode}
 		<header class="scan-heading"><h1>{t('Absensi selesai')}</h1><a href="/app/today">{t('Hari ini')}</a></header>
 		<section class="panel completed-state"><Icon name="check" size={20} /><strong>{t('Check-in dan check-out sesi ini sudah tercatat.')}</strong><button class="quiet" onclick={() => void startNextSession()}>Mulai sesi berikutnya</button></section>
 	{:else}
-		{#if wfhAllowed}<section class="panel scanner-card"><strong>{t('WFH disetujui hari ini')}</strong><p>{t('Presensi WFH tetap mencatat lokasi GPS.')}</p><button disabled={submitting||!location} onclick={()=>void submitAttendance('wfh')}>{checkedIn?t('Presensi keluar WFH'):t('Presensi masuk WFH')}</button></section>{/if}
+		{#if wfhAllowed && !offlineMode}<section class="panel scanner-card"><strong>{t('WFH disetujui hari ini')}</strong><p>{t('Presensi WFH tetap mencatat lokasi GPS.')}</p><button disabled={submitting||!location} onclick={()=>void submitAttendance('wfh')}>{checkedIn?t('Presensi keluar WFH'):t('Presensi masuk WFH')}</button></section>{/if}
 		<section class="panel scanner-card" aria-label={t('Pemindai QR')}>
 			<header class="scanner-heading">
 				<div class="scanner-title">
@@ -424,9 +460,9 @@
 			{#if result}
 				<div class="scan-result">
 					<div><strong>{checkedIn ? t('Konfirmasi check-out') : t('Konfirmasi check-in')}</strong><span>{t('Lokasi')} {location ? t('siap diverifikasi') : t('belum tersedia')}</span></div>
-					<button onclick={() => void submitAttendance()} disabled={submitting || !location}>
+					{#if offlineMode}<button onclick={() => void queueOffline()} disabled={offlineBusy || !location}>Simpan bukti offline</button>{:else}<button onclick={() => void submitAttendance()} disabled={submitting || !location}>
 						{submitting ? t('Menyimpan…') : checkedIn ? t('Absen pulang') : t('Absen masuk')}
-					</button>
+					</button>{/if}
 					<button class="quiet" onclick={() => { result = ''; error = ''; void startScan(); }}>{t('Scan lagi')}</button>
 				</div>
 			{/if}

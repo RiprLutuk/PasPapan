@@ -113,7 +113,7 @@ pub async fn list(
 ) -> Result<Json<Value>, ApiError> {
     let c = ctx(&s, &h, false).await?;
     let customers=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('id',id,'name',name,'email',email,'phone',phone) FROM commercial_customers WHERE company_id=$1 ORDER BY name").bind(c.company_id).fetch_all(&s.pool).await.map_err(database_error)?;
-    let documents=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('id',d.id,'kind',kind,'number',number,'status',status,'issue_date',issue_date,'due_date',due_date,'total_cents',total_cents,'approved_at',d.approved_at,'counterparty',coalesce(c.name,'')) FROM commercial_documents d LEFT JOIN commercial_customers c ON c.id=d.counterparty_id WHERE d.company_id=$1 ORDER BY d.created_at DESC LIMIT 100").bind(c.company_id).fetch_all(&s.pool).await.map_err(database_error)?;
+    let documents=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('id',d.id,'kind',kind,'number',number,'status',status,'issue_date',issue_date,'due_date',due_date,'total_cents',total_cents,'approved_at',d.approved_at,'counterparty',coalesce(c.name,'')) FROM commercial_documents d LEFT JOIN commercial_customers c ON c.id=d.counterparty_id AND c.company_id=d.company_id WHERE d.company_id=$1 ORDER BY d.created_at DESC LIMIT 100").bind(c.company_id).fetch_all(&s.pool).await.map_err(database_error)?;
     let mapping=sqlx::query_scalar::<_,Value>("SELECT jsonb_build_object('cash_account_id',cash_account_id,'receivable_account_id',receivable_account_id,'payable_account_id',payable_account_id,'revenue_account_id',revenue_account_id,'expense_account_id',expense_account_id) FROM commercial_ledger_mappings WHERE company_id=$1").bind(c.company_id).fetch_optional(&s.pool).await.map_err(database_error)?;
     Ok(Json(
         json!({"customers":customers,"documents":documents,"ledger_mapping":mapping}),
@@ -169,26 +169,68 @@ pub async fn document(
 ) -> Result<Json<Value>, ApiError> {
     let c = ctx(&s, &h, true).await?;
     if !matches!(b.kind.as_str(), "quote" | "invoice" | "vendor_bill")
-        || b.issue_date.len() != 10
-        || b.lines.is_empty()
-        || b.lines
-            .iter()
-            .any(|x| x.description.trim().is_empty() || x.quantity <= 0.0 || x.unit_price_cents < 0)
+        || !is_date(&b.issue_date)
+        || b.due_date
+            .as_ref()
+            .is_some_and(|date| !is_date(date) || date < &b.issue_date)
+        || b.notes.len() > 4000
+        || !(1..=200).contains(&b.lines.len())
     {
         return Err(ApiError::BadRequest("invalid commercial document"));
     }
-    let total = b
-        .lines
-        .iter()
-        .map(|x| (x.quantity * x.unit_price_cents as f64).round() as i64)
-        .sum::<i64>();
+    let mut line_totals = Vec::with_capacity(b.lines.len());
+    let mut total = 0i64;
+    for line in &b.lines {
+        if line.description.trim().is_empty()
+            || line.description.chars().count() > 500
+            || !line.quantity.is_finite()
+            || line.quantity <= 0.0
+            || line.quantity > 99_999_999_999.999
+            || line.unit_price_cents < 0
+        {
+            return Err(ApiError::BadRequest("invalid commercial line"));
+        }
+        let milli = (line.quantity * 1000.0).round();
+        if milli < 1.0 || milli / 1000.0 != line.quantity {
+            return Err(ApiError::BadRequest(
+                "quantity supports at most three decimal places",
+            ));
+        }
+        let milli = milli as i64;
+        let amount = (i128::from(milli) * i128::from(line.unit_price_cents) + 500) / 1000;
+        let line_total = i64::try_from(amount)
+            .map_err(|_| ApiError::BadRequest("commercial total exceeds supported range"))?;
+        total = total.checked_add(line_total).ok_or(ApiError::BadRequest(
+            "commercial total exceeds supported range",
+        ))?;
+        line_totals.push((milli, line_total));
+    }
+    if total == 0 && b.kind != "quote" {
+        return Err(ApiError::BadRequest(
+            "invoice and vendor bill totals must be positive",
+        ));
+    }
     let id = Uuid::now_v7();
     let number = format!("{}-{}", b.kind.to_uppercase(), id.simple());
     let mut tx = s.pool.begin().await.map_err(database_error)?;
+    people::lock_company(&mut tx, c.company_id).await?;
+    if let Some(customer) = b.counterparty_id {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM commercial_customers WHERE id=$1 AND company_id=$2)",
+        )
+        .bind(customer)
+        .bind(c.company_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        if !exists {
+            return Err(ApiError::BadRequest("customer not found"));
+        }
+    }
     sqlx::query("INSERT INTO commercial_documents(id,company_id,kind,number,counterparty_id,status,issue_date,due_date,total_cents,notes,created_by) VALUES($1,$2,$3,$4,$5,'issued',$6::date,$7::date,$8,$9,$10)").bind(id).bind(c.company_id).bind(&b.kind).bind(&number).bind(b.counterparty_id).bind(&b.issue_date).bind(b.due_date).bind(total).bind(b.notes.trim()).bind(c.user_id).execute(&mut *tx).await.map_err(database_error)?;
-    for x in b.lines {
-        let line_total = (x.quantity * x.unit_price_cents as f64).round() as i64;
-        sqlx::query("INSERT INTO commercial_document_lines(id,document_id,description,quantity,unit_price_cents,total_cents) VALUES($1,$2,$3,$4,$5,$6)").bind(Uuid::now_v7()).bind(id).bind(x.description.trim()).bind(x.quantity).bind(x.unit_price_cents).bind(line_total).execute(&mut *tx).await.map_err(database_error)?;
+    for (x, (milli, line_total)) in b.lines.into_iter().zip(line_totals) {
+        let quantity = format!("{}.{:03}", milli / 1000, milli % 1000);
+        sqlx::query("INSERT INTO commercial_document_lines(id,document_id,description,quantity,unit_price_cents,total_cents) VALUES($1,$2,$3,$4::text::numeric,$5,$6)").bind(Uuid::now_v7()).bind(id).bind(x.description.trim()).bind(quantity).bind(x.unit_price_cents).bind(line_total).execute(&mut *tx).await.map_err(database_error)?;
     }
     let mapping=sqlx::query_as::<_,(Option<Uuid>,Option<Uuid>,Option<Uuid>,Option<Uuid>,Option<Uuid>)>("SELECT cash_account_id,receivable_account_id,payable_account_id,revenue_account_id,expense_account_id FROM commercial_ledger_mappings WHERE company_id=$1").bind(c.company_id).fetch_optional(&mut *tx).await.map_err(database_error)?;
     let journal = match (b.kind.as_str(), mapping) {
@@ -246,11 +288,46 @@ pub async fn payment(
     Json(b): Json<Payment>,
 ) -> Result<Json<Value>, ApiError> {
     let c = ctx(&s, &h, true).await?;
-    if b.amount_cents <= 0 {
+    if b.amount_cents <= 0
+        || b.method.trim().is_empty()
+        || b.method.chars().count() > 80
+        || b.reference.chars().count() > 120
+    {
         return Err(ApiError::BadRequest("invalid payment"));
     }
     let mut tx = s.pool.begin().await.map_err(database_error)?;
-    let document=sqlx::query_as::<_,(String,String)>("SELECT kind,issue_date::text FROM commercial_documents WHERE id=$1 AND company_id=$2 AND status IN ('issued','paid') FOR UPDATE").bind(id).bind(c.company_id).fetch_optional(&mut *tx).await.map_err(database_error)?.ok_or(ApiError::BadRequest("document not found"))?;
+    people::lock_company(&mut tx, c.company_id).await?;
+    let document=sqlx::query_as::<_,(String,String,i64)>("SELECT kind,issue_date::text,total_cents FROM commercial_documents WHERE id=$1 AND company_id=$2 AND status='issued' FOR UPDATE").bind(id).bind(c.company_id).fetch_optional(&mut *tx).await.map_err(database_error)?.ok_or(ApiError::BadRequest("unpaid document not found"))?;
+    if !matches!(document.0.as_str(), "invoice" | "vendor_bill") {
+        return Err(ApiError::BadRequest(
+            "only invoices and vendor bills can be paid",
+        ));
+    }
+    let paid_text=sqlx::query_scalar::<_,String>("SELECT COALESCE(sum(amount_cents),0)::text FROM commercial_payments WHERE company_id=$1 AND document_id=$2")
+        .bind(c.company_id).bind(id).fetch_one(&mut *tx).await.map_err(database_error)?;
+    let paid: i64 = paid_text
+        .parse()
+        .map_err(|_| ApiError::Conflict("existing payment total exceeds supported range"))?;
+    let outstanding = document
+        .2
+        .checked_sub(paid)
+        .filter(|value| *value > 0)
+        .ok_or(ApiError::Conflict("document has no outstanding balance"))?;
+    if b.amount_cents > outstanding {
+        return Err(ApiError::BadRequest("payment exceeds outstanding balance"));
+    }
+    let payment_date: String = sqlx::query_scalar(
+        "SELECT (now() AT TIME ZONE timezone)::date::text FROM companies WHERE id=$1",
+    )
+    .bind(c.company_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(database_error)?;
+    if payment_date < document.1 {
+        return Err(ApiError::BadRequest(
+            "payment cannot precede the document date",
+        ));
+    }
     let payment_id = Uuid::now_v7();
     sqlx::query("INSERT INTO commercial_payments(id,company_id,document_id,amount_cents,method,reference,created_by) VALUES($1,$2,$3,$4,$5,$6,$7)").bind(payment_id).bind(c.company_id).bind(id).bind(b.amount_cents).bind(b.method.trim()).bind(b.reference.trim()).bind(c.user_id).execute(&mut *tx).await.map_err(database_error)?;
     let mapping=sqlx::query_as::<_,(Option<Uuid>,Option<Uuid>,Option<Uuid>)>("SELECT cash_account_id,receivable_account_id,payable_account_id FROM commercial_ledger_mappings WHERE company_id=$1").bind(c.company_id).fetch_optional(&mut *tx).await.map_err(database_error)?;
@@ -260,7 +337,7 @@ pub async fn payment(
                 &mut tx,
                 c.company_id,
                 c.user_id,
-                &document.1,
+                &payment_date,
                 b.reference.trim(),
                 "Invoice payment",
                 "commercial_payment",
@@ -276,7 +353,7 @@ pub async fn payment(
                 &mut tx,
                 c.company_id,
                 c.user_id,
-                &document.1,
+                &payment_date,
                 b.reference.trim(),
                 "Vendor payment",
                 "commercial_payment",
@@ -328,7 +405,7 @@ pub async fn document_pdf(
 ) -> Result<Response, ApiError> {
     let c = ctx(&s, &h, false).await?;
     let document = sqlx::query_as::<_, (String, String, String, String, Option<String>, i64, String, Option<String>, Option<String>)>(
-        "SELECT d.kind,d.number,d.status,d.issue_date::text,d.due_date::text,d.total_cents,d.notes,c.name,d.approved_at::text FROM commercial_documents d LEFT JOIN commercial_customers c ON c.id=d.counterparty_id WHERE d.id=$1 AND d.company_id=$2",
+        "SELECT d.kind,d.number,d.status,d.issue_date::text,d.due_date::text,d.total_cents,d.notes,c.name,d.approved_at::text FROM commercial_documents d LEFT JOIN commercial_customers c ON c.id=d.counterparty_id AND c.company_id=d.company_id WHERE d.id=$1 AND d.company_id=$2",
     )
     .bind(id)
     .bind(c.company_id)

@@ -1,6 +1,6 @@
 // Cache only public assets. Sessions, API responses and authenticated HTML stay online-only.
-const CACHE_NAME = 'paspapan-rewrite-public-v2';
-const PUBLIC_ASSETS = ['/offline.html', '/fonts/plus-jakarta-sans-latin.woff2', '/fonts/plus-jakarta-sans-latin-italic.woff2', '/brand/icon-192x192.png', '/brand/icon-512x512.png', '/brand/apple-touch-icon.png', '/brand/icon-maskable-512.png', '/brand/favicon.svg'];
+const CACHE_NAME = 'paspapan-rewrite-public-v3';
+const PUBLIC_ASSETS = ['/offline.html', '/offline-scan.html', '/offline-scan.js', '/fonts/plus-jakarta-sans-latin.woff2', '/fonts/plus-jakarta-sans-latin-italic.woff2', '/brand/icon-192x192.png', '/brand/icon-512x512.png', '/brand/apple-touch-icon.png', '/brand/icon-maskable-512.png', '/brand/favicon.svg'];
 
 self.addEventListener('install', event => {
     event.waitUntil(caches.open(CACHE_NAME).then(cache => cache.addAll(PUBLIC_ASSETS)).then(() => self.skipWaiting()));
@@ -25,7 +25,8 @@ self.addEventListener('fetch', event => {
     if (event.request.mode === 'navigate') {
         event.respondWith(fetch(event.request).catch(async () => {
             const cache = await caches.open(CACHE_NAME);
-            return (await cache.match('/offline.html')) ?? new Response('Offline', { status: 503 });
+            const fallback = url.pathname === '/app/scan' || url.pathname === '/app/scan/' ? '/offline-scan.html' : '/offline.html';
+            return (await cache.match(fallback)) ?? new Response('Offline', { status: 503 });
         }));
         return;
     }

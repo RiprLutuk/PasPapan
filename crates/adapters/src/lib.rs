@@ -1,5 +1,7 @@
 //! Concrete Postgres, object-storage, and email adapters belong here.
 pub mod mailer;
+pub mod pdf;
+pub mod report_access;
 pub mod storage;
 
 use sqlx::{PgPool, postgres::PgPoolOptions};

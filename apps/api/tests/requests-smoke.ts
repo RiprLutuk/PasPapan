@@ -1,6 +1,7 @@
 // Run against a dedicated LOCAL rewrite database and API. Creates isolated fixtures,
 // then removes only those fixtures. Never point DATABASE_URL at Laravel.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 const base = process.env.TEST_API_URL ?? 'http://127.0.0.1:4301';
 const origin = process.env.APP_ORIGIN ?? 'http://127.0.0.1:4173';
 const database = process.env.DATABASE_URL;
@@ -92,9 +93,34 @@ try {
 	}, 201)).body;
 	assert.equal(qrLocation.name, 'Kantor smoke test');
 	assert.equal(qrLocation.qr_token.length, 64);
+	const tokenHash=(token:string)=>createHash('sha256').update(token.toLowerCase()).digest('hex');
+	const initialHash=tokenHash(qrLocation.qr_token);
+	assert.equal(sql(`SELECT count(*) FROM attendance_qr_history WHERE company_id='${owner.company}' AND location_id='${qrLocation.id}' AND token_hash='${initialHash}' AND valid_from<valid_until AND latitude=-6.2 AND longitude=106.8 AND radius_meters=100`),'1');
+	assert.equal(sql(`SELECT count(*) FROM attendance_qr_history WHERE token_hash='${qrLocation.qr_token}'`),'0');
 	assert(Date.parse(qrLocation.qr_expires_at) > Date.now());
 	await call('/v1/admin/attendance-locations/refresh', login.cookie, {}, 403);
 	await call('/v1/admin/attendance-locations/refresh', owner.cookie, {}, 403, false);
+	const offlineDeviceKey=`device-${crypto.randomUUID()}`;
+	const offlineDevice=(await call('/v1/devices/sync/register',login.cookie,{device_key:offlineDeviceKey})).body;
+	const capturedAt=new Date().toISOString();
+	const offline={device_key:offlineDeviceKey,credential:offlineDevice.credential,idempotency_key:crypto.randomUUID(),action:'check_in',captured_at:capturedAt,latitude:-6.2,longitude:106.8,accuracy_meters:10,qr_token:qrLocation.qr_token};
+	const received=(await call('/v1/devices/sync/offline-attendance',login.cookie,offline)).body;
+	assert.equal(received.status,'pending_review'); assert.equal(received.applied,false);
+	assert((await call('/v1/devices/sync/offline-attendance',login.cookie)).body.some((item:any)=>item.id===received.id));
+	assert((await call('/v1/admin/attendance/offline-evidence',owner.cookie)).body.some((item:any)=>item.id===received.id));
+	await call('/v1/admin/attendance/offline-evidence',login.cookie,undefined,403);
+	assert(!(await call('/v1/admin/attendance/offline-evidence',foreign.cookie)).body.some((item:any)=>item.id===received.id));
+	assert.equal((await call('/v1/devices/sync/offline-attendance',login.cookie,offline)).body.id,received.id);
+	await call('/v1/devices/sync/offline-attendance',login.cookie,{...offline,latitude:-6.3},409);
+	await call('/v1/devices/sync/offline-attendance',login.cookie,{...offline,idempotency_key:crypto.randomUUID(),latitude:-6.3},400);
+	await call('/v1/devices/sync/offline-attendance',foreign.cookie,offline,401);
+	await call('/v1/devices/sync/offline-attendance',login.cookie,{...offline,idempotency_key:crypto.randomUUID(),captured_at:'2020-01-01T00:00:00Z'},400);
+	assert.equal(sql(`SELECT count(*) FROM attendances WHERE company_id='${owner.company}' AND user_id='${created.id}'`),'0');
+	assert.equal(sql(`SELECT count(*) FROM offline_attendance_evidence WHERE id='${received.id}' AND status='pending_review' AND request_snapshot::text NOT LIKE '%${qrLocation.qr_token}%'`),'1');
+	const ownerDeviceKey=`device-${crypto.randomUUID()}`;
+	const ownerDevice=(await call('/v1/devices/sync/register',owner.cookie,{device_key:ownerDeviceKey})).body;
+	const ownerOffline=(await call('/v1/devices/sync/offline-attendance',owner.cookie,{...offline,device_key:ownerDeviceKey,credential:ownerDevice.credential,idempotency_key:crypto.randomUUID()})).body;
+	await call(`/v1/admin/attendance/offline-evidence/${ownerOffline.id}/review`,owner.cookie,{decision:'accept',note:'Self review'},403);
 	const oldQr = qrLocation.qr_token;
 	sql(`UPDATE attendance_locations SET qr_expires_at=now()-interval '1 second' WHERE id='${qrLocation.id}'`);
 	await call('/v1/attendance/check-in', login.cookie, {
@@ -103,6 +129,9 @@ try {
 	const renewed = await Promise.all([1, 2].map(() => call('/v1/admin/attendance-locations/refresh', owner.cookie, {})));
 	qrLocation.qr_token = renewed[0].body.find((item: any) => item.id === qrLocation.id).qr_token;
 	assert.notEqual(qrLocation.qr_token, oldQr);
+	assert.equal((await call('/v1/devices/sync/offline-attendance',login.cookie,offline)).body.duplicate,true);
+	assert.equal(sql(`SELECT count(*) FROM attendance_qr_history WHERE location_id='${qrLocation.id}'`),'2');
+	assert.equal(sql(`SELECT count(*) FROM attendance_qr_history WHERE location_id='${qrLocation.id}' AND token_hash='${initialHash}' AND valid_until<=now()`),'1');
 	assert.equal(renewed[1].body.find((item: any) => item.id === qrLocation.id).qr_token, qrLocation.qr_token);
 	assert.equal((await call('/v1/admin/attendance-locations/refresh', foreign.cookie, {})).body.length, 0);
 	await call('/v1/attendance/check-in', login.cookie, {
@@ -125,10 +154,40 @@ try {
 	assert.match(checkedOut.body.check_in_time, /^\d{2}:\d{2}$/);
 	assert.match(checkedOut.body.check_out_time, /^\d{2}:\d{2}$/);
 	assert.equal(checkedOut.body.status, 'checked_out');
+	await call(`/v1/admin/attendance/offline-evidence/${received.id}/review`,login.cookie,{decision:'accept',note:'No permission'},403);
+	await call(`/v1/admin/attendance/offline-evidence/${received.id}/review`,foreign.cookie,{decision:'accept',note:'Other tenant'},400);
+
+	const payrollLock=crypto.randomUUID();
+	sql(`INSERT INTO payroll_periods(id,company_id,period_start,period_end,status) SELECT '${payrollLock}',company_id,(captured_at AT TIME ZONE attendance_timezone)::date,(captured_at AT TIME ZONE attendance_timezone)::date,'published' FROM offline_attendance_evidence WHERE id='${received.id}'`);
+	await call(`/v1/admin/attendance/offline-evidence/${received.id}/review`,owner.cookie,{decision:'accept',note:'Locked payroll'},409);
+	assert.equal(sql(`SELECT status FROM offline_attendance_evidence WHERE id='${received.id}'`),'pending_review');
+	sql(`DELETE FROM payroll_periods WHERE id='${payrollLock}'`);
+	await call(`/v1/admin/attendance/offline-evidence/${received.id}/review`,owner.cookie,{decision:'accept',note:'Overlaps'},409);
+	await call(`/v1/admin/attendance/offline-evidence/${received.id}/review`,owner.cookie,{decision:'reject',note:'Already recorded online'});
+	await call(`/v1/admin/attendance/offline-evidence/${received.id}/review`,owner.cookie,{decision:'reject',note:'Repeat'},409);
+	await Bun.sleep(30);
+	const nextOffline={...offline,idempotency_key:crypto.randomUUID(),captured_at:new Date().toISOString(),qr_token:qrLocation.qr_token};
+	const pendingIn=(await call('/v1/devices/sync/offline-attendance',login.cookie,nextOffline)).body;
+	const originalTimezone=sql(`SELECT timezone FROM companies WHERE id='${owner.company}'`);
+	sql(`UPDATE companies SET timezone='UTC' WHERE id='${owner.company}'`);
+	const acceptedIn=(await call(`/v1/admin/attendance/offline-evidence/${pendingIn.id}/review`,owner.cookie,{decision:'accept',note:'Verified with employee'})).body;
+	assert.equal(sql(`SELECT attendance_timezone FROM attendances WHERE id='${acceptedIn.attendance_id}'`),originalTimezone);
+	sql(`UPDATE companies SET timezone='${originalTimezone}' WHERE id='${owner.company}'`);
+	assert.equal(acceptedIn.status,'accepted');
+	const acceptedRetry=(await call('/v1/devices/sync/offline-attendance',login.cookie,nextOffline)).body; assert.equal(acceptedRetry.applied,true); assert.equal(acceptedRetry.attendance_id,acceptedIn.attendance_id);
+	assert.equal(sql(`SELECT count(*) FROM attendances WHERE id='${acceptedIn.attendance_id}' AND checked_in_at IS NOT NULL AND checked_out_at IS NULL`),'1');
+	await Bun.sleep(30);
+	const pendingOut=(await call('/v1/devices/sync/offline-attendance',login.cookie,{...nextOffline,idempotency_key:crypto.randomUUID(),action:'check_out',captured_at:new Date().toISOString()})).body;
+	const acceptedOut=(await call(`/v1/admin/attendance/offline-evidence/${pendingOut.id}/review`,owner.cookie,{decision:'accept',note:'Verified checkout'})).body;
+	assert.equal(acceptedOut.attendance_id,acceptedIn.attendance_id);
+	assert.equal(sql(`SELECT count(*) FROM attendances WHERE id='${acceptedIn.attendance_id}' AND checked_out_at >= checked_in_at`),'1');
+	assert.equal((await call('/v1/devices/sync/offline-attendance',login.cookie)).body.find((item:any)=>item.id===pendingOut.id).review_note,'Verified checkout');
+
 	await call('/v1/attendance/check-in', foreign.cookie, {
 		latitude: -6.2, longitude: 106.8, qr_token: qrLocation.qr_token
 	}, 400);
 	await call(`/v1/admin/attendance-locations/${qrLocation.id}/status`, owner.cookie, { active: false }, 204);
+	assert.equal(sql(`SELECT count(*) FROM attendance_qr_history WHERE location_id='${qrLocation.id}' AND token_hash='${tokenHash(qrLocation.qr_token)}' AND valid_until<=now()`),'1');
 	await call('/v1/attendance/check-in', login.cookie, {
 		latitude: -6.2, longitude: 106.8, qr_token: qrLocation.qr_token
 	}, 400);
@@ -192,7 +251,14 @@ try {
 	assert.equal((await call('/v1/schedule', employee.cookie)).body.length, 0);
 	const own = (await call('/v1/requests', owner.cookie, body)).body;
 	await call(`/v1/requests/${own.id}/manager-decision`, owner.cookie, decision, 400);
-	const reject = (await call('/v1/requests', employee.cookie, body)).body;
+	await call('/v1/requests', employee.cookie, body, 400);
+	const nextLeave = { ...body, starts_on: '2026-11-04', ends_on: '2026-11-05' };
+	await call('/v1/requests',employee.cookie,{...body,kind:'wfh'},400);
+	const remote=(await call('/v1/requests',employee.cookie,{...nextLeave,kind:'wfh'})).body;
+	await call('/v1/requests',employee.cookie,nextLeave,400);
+	await call('/v1/requests',employee.cookie,{...nextLeave,kind:'wfh'},400);
+	await call(`/v1/requests/${remote.id}/cancel`,employee.cookie,{},204);
+	const reject = (await call('/v1/requests', employee.cookie, nextLeave)).body;
 	await call(`/v1/requests/${reject.id}/manager-decision`, manager.cookie, { decision: 'rejected' }, 204);
 	await call(`/v1/requests/${reject.id}/admin-decision`, owner.cookie, decision, 400);
 	await call('/v1/auth/logout', login.cookie, {}, 204);
@@ -205,7 +271,7 @@ try {
 	await call('/v1/admin/access', stranger.cookie, undefined, 403);
 	assert(!(await call('/v1/auth/session', stranger.cookie)).body.capabilities.includes('admin.access.manage'));
 	sql(`UPDATE company_memberships SET role='manager' WHERE company_id='${owner.company}' AND user_id='${stranger.id}'`);
-	const scoped = (await call('/v1/requests', employee.cookie, body)).body;
+	const scoped = (await call('/v1/requests', employee.cookie, nextLeave)).body;
 	await call(`/v1/requests/${scoped.id}/manager-decision`, owner.cookie, decision, 204);
 	await call(`/v1/admin/access/members/${manager.id}`, owner.cookie, { ...assignment, grants: ['requests.approvals.admin'] }, 204);
 	assert((await call('/v1/approvals', manager.cookie)).body.some((item: { id: string }) => item.id === scoped.id));
@@ -308,7 +374,7 @@ try {
 } finally {
 	// IDs are generated UUIDs returned by this run only; preserve all other local data.
 	for (const id of companies) {
-		sql(`DELETE FROM request_decisions WHERE company_id='${id}';
+		sql(`DELETE FROM offline_attendance_evidence WHERE company_id='${id}'; DELETE FROM request_decisions WHERE company_id='${id}';
 			DELETE FROM member_access WHERE company_id='${id}';
 			DELETE FROM access_roles WHERE company_id='${id}';
 			DELETE FROM audit_events WHERE company_id='${id}';

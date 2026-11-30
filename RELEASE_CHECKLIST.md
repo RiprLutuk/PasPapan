@@ -7,6 +7,7 @@ Gunakan checklist ini untuk setiap rilis. Status beta tidak berarti semua data a
 - [ ] `cargo fmt --check`, `cargo clippy --workspace -- -D warnings`, dan `cargo test --workspace` lulus.
 - [ ] `bun run check`, `bun run test:web`, `bun run build`, dan `ADAPTER=cloudflare bun run build` lulus.
 - [ ] Tes integrasi dijalankan pada database rewrite lokal terisolasi; hasil dan batas provider dicatat.
+- [ ] `bun run test:migration` lulus dengan PostgreSQL sementara untuk importer akun dan presensi.
 - [ ] Batas yang belum selesai di `rust/MAP.md` dan `guides/rewrite-parity.md` ditinjau.
 
 ## Deployment
