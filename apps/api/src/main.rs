@@ -1707,8 +1707,13 @@ async fn create_request(
         || request.minutes.is_some_and(|minutes| minutes <= 0)
         || request.amount_cents.is_some_and(|amount| amount <= 0)
         || (request.kind == "overtime" && request.minutes.is_none())
+        || (request.kind != "overtime" && request.minutes.is_some())
         || (matches!(request.kind.as_str(), "reimbursement" | "cash_advance")
             && request.amount_cents.is_none())
+        || (!matches!(request.kind.as_str(), "reimbursement" | "cash_advance")
+            && request.amount_cents.is_some())
+        || (request.kind != "attendance_correction"
+            && (request.corrected_check_in.is_some() || request.corrected_check_out.is_some()))
         || (request.kind == "shift_swap" && request.target_user_id.is_none())
     {
         return Err(ApiError::BadRequest("invalid request details"));
@@ -1765,6 +1770,21 @@ async fn create_request(
     }
     let id = Uuid::now_v7();
     let mut transaction = state.pool.begin().await.map_err(database_error)?;
+    if let Some(minutes) = request.minutes {
+        let fits: bool =
+            sqlx::query_scalar("SELECT $3::bigint <= (($2::date - $1::date + 1)::bigint * 1440)")
+                .bind(&request.starts_on)
+                .bind(&request.ends_on)
+                .bind(minutes)
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(database_error)?;
+        if !fits {
+            return Err(ApiError::BadRequest(
+                "overtime exceeds the requested date range",
+            ));
+        }
+    }
     let mut details = request_effects::prepare(&mut transaction, &context, &request).await?;
     if matches!(request.kind.as_str(), "leave" | "wfh") {
         people::lock_company(&mut transaction, context.company_id).await?;

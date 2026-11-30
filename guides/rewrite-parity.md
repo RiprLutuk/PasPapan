@@ -24,6 +24,7 @@ Workflow aplikasi pada matriks ini sudah mempunyai implementasi BE dan FE. Integ
 
 - Akun memilih tenant secara eksplisit; perpindahan tenant mematikan token sesi lama, termasuk uji isolasi dan pembatasan autentikasi.
 - Koreksi disetujui mengubah catatan presensi; tukar shift memerlukan consent rekan dan memperbarui dua penugasan secara atomik.
+- Field nominal, durasi lembur, dan jam koreksi hanya diterima pada jenis pengajuan yang sesuai. Durasi lembur tidak boleh melebihi seluruh menit dalam rentang tanggal yang diajukan.
 - Koreksi memilih sesi presensi secara eksplisit bila ada beberapa sesi, mempertahankan zona waktunya, dan menolak interval yang bertabrakan dengan sesi lain. Persetujuan menolak bila sesi berubah sejak pengajuan; pengajuan lama tanpa snapshot memerlukan pengajuan ulang bila sesinya ambigu.
 - WFH harus disetujui untuk tanggal perusahaan saat ini. GPS tetap disimpan, sedangkan mode kantor memakai QR aktif dan radius lokasi.
 - Kalender cuti menghitung hari kerja/libur dan menyimpan snapshot hari terpakai. Perubahan kalender tidak mengubah pemakaian pengajuan lama.

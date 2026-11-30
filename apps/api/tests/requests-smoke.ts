@@ -221,6 +221,11 @@ try {
 	assert.equal((await call('/v1/requests', employee.cookie, body, 403, false)).body.error, 'untrusted request origin');
 	await call('/v1/requests', employee.cookie, { ...body, starts_on: '2026-02-30' }, 400);
 	await call('/v1/requests', employee.cookie, { ...body, ends_on: '2026-01-01' }, 400);
+	await call('/v1/requests',employee.cookie,{...body,minutes:10},400);
+	await call('/v1/requests',employee.cookie,{...body,amount_cents:100},400);
+	await call('/v1/requests',employee.cookie,{...body,corrected_check_in:'08:00'},400);
+	await call('/v1/requests',employee.cookie,{...body,kind:'overtime',starts_on:'2026-11-03',ends_on:'2026-11-03',minutes:1441},400);
+	await call('/v1/requests',employee.cookie,{...body,kind:'overtime',starts_on:'2026-11-03',ends_on:'2026-11-04',minutes:2881},400);
 	const entry = (await call('/v1/requests', employee.cookie, body)).body;
 	const decision = { decision: 'approved', note: 'Verified' };
 	await call('/v1/approvals', employee.cookie, undefined, 403);
