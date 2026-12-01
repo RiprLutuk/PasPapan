@@ -11,7 +11,6 @@ const destinations: Record<string, Destination> = {
 	'/admin/inbox': { destination: '/app/notifications', label: 'Inbox tim' },
 	'/admin/notifications': { destination: '/app/notifications', label: 'Notifikasi admin' },
 	'/admin/operational-health': { destination: '/admin/system-info', label: 'Kesehatan operasional' },
-	'/admin/reports': { destination: '/admin/dashboard', label: 'Pusat laporan' },
 	'/admin/system-maintenance': { destination: '/admin/system-info', label: 'Pemeliharaan sistem' },
 	'/admin/user-sessions': { destination: '/admin/access', label: 'Sesi pengguna' },
 	'/team-kasbon': { destination: '/app/approvals?kind=cash_advance', label: 'Kasbon tim' },

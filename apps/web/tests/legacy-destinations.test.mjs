@@ -21,7 +21,6 @@ test('business workflows with dedicated modules do not fall back to generic work
 		'/admin/inbox',
 		'/admin/notifications',
 		'/admin/operational-health',
-		'/admin/reports',
 		'/admin/system-maintenance',
 		'/admin/user-sessions',
 		'/team-kasbon'
@@ -31,6 +30,8 @@ test('business workflows with dedicated modules do not fall back to generic work
 });
 
 test('native destinations never redirect to themselves and app aliases resolve once', () => {
+	assert.equal(legacyDestination('/admin/reports'), null);
+	assert.equal(legacyDestination('/admin/reports/'), null);
 	assert.equal(legacyDestination('/admin/activity-logs'), null);
 	assert.equal(legacyDestination('/admin/import-export/users'), null);
 	assert.equal(legacyDestination('/face-enrollment'),null);
