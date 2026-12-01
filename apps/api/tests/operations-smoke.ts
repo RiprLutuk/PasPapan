@@ -131,6 +131,12 @@ try {
 	const fractional=(await call('/v1/admin/commercial',admin.cookie,{...commonDocument,kind:'quote',lines:[{description:'Fraction',quantity:1.005,unit_price_cents:1000}]})).body;
 	assert.equal(fractional.total_cents,1005);
 	assert.equal(sql(`SELECT quantity::text FROM commercial_document_lines WHERE document_id='${fractional.id}'`),'1.005');
+	const documentPdf=await fetch(base+`/v1/admin/commercial/documents/${fractional.id}/pdf`,{headers:reportHeaders(admin.cookie)});
+	assert.equal(documentPdf.status,200);assert.match(documentPdf.headers.get('content-type')??'',/^application\/pdf/);
+	assert.equal(new TextDecoder().decode((await documentPdf.arrayBuffer()).slice(0,5)),'%PDF-');
+	const foreignPdf=await fetch(base+`/v1/admin/commercial/documents/${fractional.id}/pdf`,{headers:reportHeaders(foreign.cookie)});
+	assert.equal(foreignPdf.status,400);
+
 	const invoice=(await call('/v1/admin/commercial',admin.cookie,{kind:'invoice',issue_date:'2020-01-15',counterparty_id:null,due_date:null,notes:'',lines:[{description:'fixture',quantity:1,unit_price_cents:1000}]})).body;
 	await call('/v1/admin/commercial/ledger-mapping',admin.cookie,{receivable_account_id:secondReceivable.id,revenue_account_id:incomeAccount.id});
 	await call(`/v1/admin/commercial/documents/${invoice.id}/payments`,admin.cookie,{amount_cents:100,reference:'no cash'},409);

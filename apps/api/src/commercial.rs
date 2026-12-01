@@ -469,8 +469,8 @@ pub async fn document_pdf(
     .await
     .map_err(database_error)?
     .ok_or(ApiError::BadRequest("document not found"))?;
-    let lines = sqlx::query_as::<_, (String, f64, i64, i64)>(
-        "SELECT description,quantity,unit_price_cents,total_cents FROM commercial_document_lines WHERE document_id=$1 ORDER BY id",
+    let lines = sqlx::query_as::<_, (String, String, i64, i64)>(
+        "SELECT description,quantity::text,unit_price_cents,total_cents FROM commercial_document_lines WHERE document_id=$1 ORDER BY id",
     )
     .bind(id)
     .fetch_all(&s.pool)
@@ -493,11 +493,15 @@ pub async fn document_pdf(
         lines
             .into_iter()
             .map(|(description, quantity, price, total)| {
-                format!("{description} — {quantity} x Rp {price} = Rp {total}")
+                format!(
+                    "{description} — {quantity} x Rp {} = Rp {}",
+                    format_rupiah_cents(price),
+                    format_rupiah_cents(total)
+                )
             }),
     );
     content.push(String::new());
-    content.push(format!("TOTAL: Rp {}", document.5));
+    content.push(format!("TOTAL: Rp {}", format_rupiah_cents(document.5)));
     if !document.6.is_empty() {
         content.push(format!("Notes: {}", document.6));
     }
@@ -509,4 +513,24 @@ pub async fn document_pdf(
         "PasPapan commercial document",
         content,
     ))
+}
+
+fn format_rupiah_cents(cents: i64) -> String {
+    let value = i128::from(cents);
+    let sign = if value < 0 { "-" } else { "" };
+    let amount = value.abs();
+    format!("{sign}{}.{:02}", amount / 100, amount % 100)
+}
+
+#[cfg(test)]
+mod commercial_pdf_tests {
+    use super::format_rupiah_cents;
+
+    #[test]
+    fn cents_are_rendered_as_rupiah_without_float_rounding() {
+        assert_eq!(format_rupiah_cents(100_000), "1000.00");
+        assert_eq!(format_rupiah_cents(101), "1.01");
+        assert_eq!(format_rupiah_cents(-1), "-0.01");
+        assert_eq!(format_rupiah_cents(i64::MIN), "-92233720368547758.08");
+    }
 }
