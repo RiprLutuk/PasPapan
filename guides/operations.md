@@ -40,7 +40,7 @@ Migrasi SQL berada di `apps/api/migrations/` (gunakan seluruh berkas berversi pa
 # Menjalankan migrasi secara eksplisit
 cargo run -p paspapan-api --bin migrate
 
-# Membuat akun demo lokal (superuser@local.test, admin@local.test, user@local.test)
+# Membuat akun demo lokal (superadmin@local.test, admin@local.test, user@local.test)
 cargo run -p paspapan-api --bin seed_local
 ```
 Jalankan perintah di atas dari root repository agar `apps/api/.env` terbaca. Seed hanya untuk database lokal; tidak digunakan sebagai bootstrap akun production. Jika `AUTO_MIGRATE=true`, API menjalankan migrasi yang belum terpasang pada startup untuk skema rewrite yang dikelola SQLx. Pada production, utamakan migrasi eksplisit setelah backup. Migrasi ini tidak mengimpor data Laravel.

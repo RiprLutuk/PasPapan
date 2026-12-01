@@ -182,11 +182,11 @@ Jangan hanya membuka server API dan mengharapkan UI muncul. FE berjalan di port 
 
 | Akun seed lokal | Email | Password | Base role |
 | --- | --- | --- | --- |
-| Pemilik | `superuser@local.test` | `superuser-local` | `owner` |
+| Pemilik | `superadmin@local.test` | `superadmin-local` | `owner` |
 | Admin | `admin@local.test` | `admin-local-123` | `admin` |
 | Karyawan | `user@local.test` | `user-local-123` | `employee` |
 
-Akun di atas dibuat oleh `seed_local`, bukan akun bawaan semua instalasi atau jaminan akses demo publik. Seed tidak mereset password akun yang sudah ada. **Jangan jalankan seed lokal pada database production.** Tanpa seed, gunakan registrasi workspace untuk membuat pemilik pertama.
+Akun di atas dibuat oleh `seed_local`, bukan akun bawaan semua instalasi atau jaminan akses demo publik. Seed menghapus dan membuat ulang data workspace `local-demo` serta akun `@local.test`, termasuk password; gunakan hanya pada database lokal yang datanya boleh direset. **Jangan jalankan seed lokal pada database production.** Tanpa seed, gunakan registrasi workspace untuk membuat pemilik pertama.
 
 ### Opsi: Podman
 
