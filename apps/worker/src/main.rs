@@ -37,6 +37,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Err(err)=purge_expired_integrity_events(&pool).await { error!(error=%err,"failed to purge expired integrity events"); }
                 if let Err(err)=purge_expired_qr_history(&pool).await { error!(error=%err,"failed to purge expired QR evidence"); }
                 if let Err(err)=purge_collaboration_events(&pool).await { error!(error=%err,"failed to purge expired collaboration events"); }
+                if let Err(err)=purge_expired_reset_secrets(&pool).await { error!(error=%err,"failed to purge expired password reset secrets"); }
                 if let Err(err) = process_pending_outbox(&pool, &mailer).await {
                     error!(error = %err, "failed to process outbox batch");
                 }
@@ -80,6 +81,14 @@ async fn purge_collaboration_events(pool: &PgPool) -> Result<u64, sqlx::Error> {
         sqlx::query("DELETE FROM collaboration_events WHERE created_at < now()-interval '7 days'")
             .execute(pool)
             .await?;
+    Ok(result.rows_affected())
+}
+
+/// Reset links expire after 30 minutes. Remove them from the durable outbox after delivery
+/// or expiry, including old events that predate token IDs. Expired messages cannot be useful.
+async fn purge_expired_reset_secrets(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query("UPDATE outbox_events SET payload=payload-'reset_url', processed_at=COALESCE(processed_at,now()) WHERE event_type='auth.password_reset_requested' AND payload ? 'reset_url' AND (processed_at IS NOT NULL OR created_at <= now()-interval '30 minutes')")
+        .execute(pool).await?;
     Ok(result.rows_affected())
 }
 
@@ -410,7 +419,8 @@ async fn process_pending_outbox(pool: &PgPool, mailer: &Mailer) -> Result<usize,
             Ok(_) => {
                 sqlx::query(
                     "UPDATE outbox_events
-                     SET processed_at = NOW(), attempts = attempts + 1
+                     SET processed_at = NOW(), attempts = attempts + 1,
+                         payload = CASE WHEN event_type = 'auth.password_reset_requested' THEN payload - 'reset_url' ELSE payload END
                      WHERE id = $1",
                 )
                 .bind(id)
@@ -467,6 +477,17 @@ mod report_csv_tests {
         .execute(&pool)
         .await
         .unwrap();
+        let fresh_event = uuid::Uuid::now_v7();
+        let expired_event = uuid::Uuid::now_v7();
+        let delivered_event = uuid::Uuid::now_v7();
+        sqlx::query("INSERT INTO outbox_events(id,company_id,event_type,payload,created_at,processed_at) VALUES ($1,$4,'auth.password_reset_requested',jsonb_build_object('reset_url','fresh'),now(),NULL),($2,$4,'auth.password_reset_requested',jsonb_build_object('reset_url','expired'),now()-interval '31 minutes',NULL),($3,$4,'auth.password_reset_requested',jsonb_build_object('reset_url','delivered'),now(),now())")
+            .bind(fresh_event).bind(expired_event).bind(delivered_event).bind(company).execute(&pool).await.unwrap();
+        super::purge_expired_reset_secrets(&pool).await.unwrap();
+        let events = sqlx::query_as::<_, (uuid::Uuid, bool, bool)>("SELECT id,payload ? 'reset_url',processed_at IS NOT NULL FROM outbox_events WHERE id=ANY($1)")
+            .bind(vec![fresh_event,expired_event,delivered_event]).fetch_all(&pool).await.unwrap();
+        assert!(events.contains(&(fresh_event, true, false)));
+        assert!(events.contains(&(expired_event, false, true)));
+        assert!(events.contains(&(delivered_event, false, true)));
         let reset_id = uuid::Uuid::now_v7();
         let reset_payload = serde_json::json!({"token_id":reset_id,"user_id":user,"email":format!("{user}@example.test")});
         let mut reset_tx = pool.begin().await.unwrap();
@@ -500,6 +521,56 @@ mod report_csv_tests {
                 .unwrap()
         );
         reset_tx.rollback().await.unwrap();
+        sqlx::query("DELETE FROM outbox_events WHERE id=ANY($1)")
+            .bind(vec![fresh_event, expired_event, delivered_event])
+            .execute(&pool)
+            .await
+            .unwrap();
+        let unrelated_pending: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM outbox_events WHERE processed_at IS NULL")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            unrelated_pending, 0,
+            "outbox delivery test requires an empty isolated database"
+        );
+        let active_id = uuid::Uuid::now_v7();
+        let active_event = uuid::Uuid::now_v7();
+        let reset_url = "https://example.test/reset?token=fixture";
+        sqlx::query("INSERT INTO password_reset_tokens(id,company_id,user_id,token_hash,expires_at) VALUES($1,$2,$3,$4,now()+interval '30 minutes')")
+            .bind(active_id).bind(company).bind(user).bind(format!("fixture-{active_id}")).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO outbox_events(id,company_id,event_type,payload) VALUES($1,$2,'auth.password_reset_requested',$3)")
+            .bind(active_event).bind(company).bind(serde_json::json!({"token_id":active_id,"user_id":user,"email":format!("{user}@example.test"),"full_name":"Fixture","reset_url":reset_url})).execute(&pool).await.unwrap();
+        let spool = std::env::temp_dir().join(format!("paspapan-worker-reset-{active_event}"));
+        let mailer =
+            paspapan_adapters::mailer::Mailer::new(paspapan_adapters::mailer::MailConfig {
+                driver: paspapan_adapters::mailer::MailDriver::Local,
+                from_name: "Fixture".into(),
+                from_address: "sender@example.test".into(),
+                local_spool_dir: spool.clone(),
+                smtp_host: String::new(),
+                smtp_port: 0,
+                smtp_username: String::new(),
+                smtp_password: String::new(),
+                smtp_starttls: false,
+                webhook_endpoint: String::new(),
+                webhook_api_key: String::new(),
+            });
+        super::process_pending_outbox(&pool, &mailer).await.unwrap();
+        let state = sqlx::query_as::<_, (bool, bool)>(
+            "SELECT processed_at IS NOT NULL,payload ? 'reset_url' FROM outbox_events WHERE id=$1",
+        )
+        .bind(active_event)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state, (true, false));
+        assert_eq!(
+            paspapan_adapters::mailer::Mailer::spooled_messages_count(&spool),
+            1
+        );
+        tokio::fs::remove_dir_all(&spool).await.unwrap();
         sqlx::query("INSERT INTO attendances(id,company_id,user_id,attendance_date,checked_in_at) VALUES($1,$2,$3,current_date,now())").bind(uuid::Uuid::now_v7()).bind(company).bind(user).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO legacy_attendance_imports(company_id,source_label,source_company_id,source_attendance_id,source_user_id,user_id,source_timezone,source_record) VALUES($1,'fixture',1,'sick-1','legacy-user',$2,'Asia/Jakarta',jsonb_build_object('date','2025-01-02','status','sick','note','=unsafe note'))").bind(company).bind(user).execute(&pool).await.unwrap();
         let attachment = super::scheduled_report_attachment(&pool, company, "attendance", "csv")
