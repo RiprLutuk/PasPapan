@@ -252,6 +252,20 @@ async fn report_schedule_authorized(
 }
 
 async fn process_pending_outbox(pool: &PgPool, mailer: &Mailer) -> Result<usize, sqlx::Error> {
+    let mut delivered = 0;
+    for _ in 0..25 {
+        match process_one_outbox(pool, mailer).await? {
+            Some(true) => delivered += 1,
+            Some(false) => {}
+            None => break,
+        }
+    }
+    Ok(delivered)
+}
+
+/// Commit each delivery separately so an error on a later event cannot roll back
+/// the recorded outcome of earlier messages in the same polling cycle.
+async fn process_one_outbox(pool: &PgPool, mailer: &Mailer) -> Result<Option<bool>, sqlx::Error> {
     let app_url = paspapan_adapters::env_var("APP_ORIGIN")
         .ok()
         .and_then(|origins| {
@@ -268,13 +282,17 @@ async fn process_pending_outbox(pool: &PgPool, mailer: &Mailer) -> Result<usize,
          FROM outbox_events
          WHERE processed_at IS NULL AND available_at <= NOW() AND attempts < 5
          ORDER BY available_at ASC, created_at ASC
-         LIMIT 25
+         LIMIT 1
          FOR UPDATE SKIP LOCKED",
     )
     .fetch_all(&mut *tx)
     .await?;
 
-    let mut processed = 0_usize;
+    if rows.is_empty() {
+        tx.commit().await?;
+        return Ok(None);
+    }
+    let mut processed = false;
     for (id, company_id, event_type, payload) in rows {
         let result = match event_type.as_str() {
             "auth.password_reset_requested" => {
@@ -426,7 +444,7 @@ async fn process_pending_outbox(pool: &PgPool, mailer: &Mailer) -> Result<usize,
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
-                processed += 1;
+                processed = true;
             }
             Err(err) => {
                 warn!(event_id = %id, error = %err, "outbox delivery attempt failed");
@@ -444,7 +462,7 @@ async fn process_pending_outbox(pool: &PgPool, mailer: &Mailer) -> Result<usize,
     }
 
     tx.commit().await?;
-    Ok(processed)
+    Ok(Some(processed))
 }
 
 #[cfg(test)]
@@ -568,6 +586,26 @@ mod report_csv_tests {
         assert_eq!(state, (true, false));
         assert_eq!(
             paspapan_adapters::mailer::Mailer::spooled_messages_count(&spool),
+            1
+        );
+        let first_event = uuid::Uuid::now_v7();
+        let second_event = uuid::Uuid::now_v7();
+        sqlx::query("INSERT INTO outbox_events(id,company_id,event_type,payload) VALUES ($1,$3,'notification.email','{}'),($2,$3,'notification.email','{}')")
+            .bind(first_event).bind(second_event).bind(company).execute(&pool).await.unwrap();
+        assert_eq!(
+            super::process_one_outbox(&pool, &mailer).await.unwrap(),
+            Some(true)
+        );
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM outbox_events WHERE id=ANY($1) AND processed_at IS NULL",
+        )
+        .bind(vec![first_event, second_event])
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(remaining, 1);
+        assert_eq!(
+            super::process_pending_outbox(&pool, &mailer).await.unwrap(),
             1
         );
         tokio::fs::remove_dir_all(&spool).await.unwrap();

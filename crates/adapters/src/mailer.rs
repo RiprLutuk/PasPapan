@@ -173,7 +173,13 @@ impl Mailer {
 
         match self.config.driver {
             MailDriver::Local => self.write_local_spool(&message_id, &raw_mime).await,
-            MailDriver::Smtp => match self.send_smtp(message, &message_id, &raw_mime).await {
+            MailDriver::Smtp => match tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                self.send_smtp(message, &message_id, &raw_mime),
+            )
+            .await
+            .unwrap_or_else(|_| Err("SMTP delivery timed out".to_owned()))
+            {
                 Ok(receipt) => Ok(receipt),
                 Err(smtp_err) => {
                     // Always spool locally as fallback so no critical reset email is lost
@@ -666,6 +672,33 @@ mod tests {
                 .unwrap_err()
                 .contains("MAIL_DRIVER")
         );
+    }
+
+    #[tokio::test]
+    async fn stalled_smtp_times_out_and_returns_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+        });
+        let temp_dir = std::env::temp_dir().join(format!("paspapan-smtp-timeout-{}", port));
+        let mut config = webhook_test_config(String::new());
+        config.driver = MailDriver::Smtp;
+        config.smtp_host = "127.0.0.1".into();
+        config.smtp_port = port;
+        config.local_spool_dir = temp_dir.clone();
+        let message = build_password_reset_email(
+            "User",
+            "recipient@example.test",
+            "https://example.test/reset",
+            30,
+        );
+        let error = Mailer::new(config).send(&message).await.unwrap_err();
+        assert!(error.contains("SMTP delivery timed out"));
+        assert_eq!(Mailer::spooled_messages_count(&temp_dir), 1);
+        server.abort();
+        tokio::fs::remove_dir_all(temp_dir).await.unwrap();
     }
 
     fn webhook_test_config(endpoint: String) -> MailConfig {
