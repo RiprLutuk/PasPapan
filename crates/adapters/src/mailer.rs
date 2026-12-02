@@ -42,6 +42,7 @@ pub enum MailDriver {
     Local,
     Smtp,
     Webhook,
+    Invalid,
 }
 
 impl MailDriver {
@@ -50,7 +51,17 @@ impl MailDriver {
             Self::Local => "local",
             Self::Smtp => "smtp",
             Self::Webhook => "webhook",
+            Self::Invalid => "invalid",
         }
+    }
+}
+
+fn parse_driver(value: &str) -> MailDriver {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "local" | "log" => MailDriver::Local,
+        "smtp" => MailDriver::Smtp,
+        "resend" | "webhook" | "http" => MailDriver::Webhook,
+        _ => MailDriver::Invalid,
     }
 }
 
@@ -100,16 +111,7 @@ pub struct Mailer {
 
 impl Mailer {
     pub fn from_env() -> Self {
-        let driver = match env_var("MAIL_DRIVER")
-            .unwrap_or_else(|_| "local".to_owned())
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "smtp" => MailDriver::Smtp,
-            "resend" | "webhook" | "http" => MailDriver::Webhook,
-            _ => MailDriver::Local,
-        };
+        let driver = parse_driver(&env_var("MAIL_DRIVER").unwrap_or_else(|_| "local".to_owned()));
 
         let smtp_port = env_var("MAIL_SMTP_PORT")
             .ok()
@@ -184,6 +186,7 @@ impl Mailer {
                 }
             },
             MailDriver::Webhook => self.send_webhook(message, key).await,
+            MailDriver::Invalid => Err("invalid MAIL_DRIVER configuration".to_owned()),
         }
     }
 
@@ -643,6 +646,26 @@ mod tests {
         assert!(!saved.contains("\r\nBcc:"));
         assert_eq!(Mailer::spooled_messages_count(&temp_dir), 1);
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+
+    #[tokio::test]
+    async fn unknown_mail_driver_fails_instead_of_silently_spooling() {
+        assert_eq!(parse_driver("smpt"), MailDriver::Invalid);
+        let mut config = webhook_test_config("https://example.test".to_owned());
+        config.driver = parse_driver("smpt");
+        let message = build_password_reset_email(
+            "User",
+            "recipient@example.test",
+            "https://example.test/reset",
+            30,
+        );
+        assert!(
+            Mailer::new(config)
+                .send(&message)
+                .await
+                .unwrap_err()
+                .contains("MAIL_DRIVER")
+        );
     }
 
     fn webhook_test_config(endpoint: String) -> MailConfig {
