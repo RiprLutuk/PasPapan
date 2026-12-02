@@ -1012,7 +1012,7 @@ async fn attendance_exceptions(
            SELECT 'late_checkout',a.id,u.full_name,a.attendance_date::text,a.checked_out_at::text, \
                   'Checkout tercatat setelah batas recovery shift.' FROM attendances a JOIN users u ON u.id=a.user_id \
            WHERE a.company_id=$1 AND a.checked_out_at IS NOT NULL AND COALESCE((a.shift_snapshot->>'crosses_midnight')::boolean,false) \
-             AND a.checked_out_at > ((a.attendance_date+(a.shift_snapshot->>'ends_at')::time+make_interval(mins=>a.checkout_grace_minutes)) AT TIME ZONE COALESCE(a.attendance_timezone,'Asia/Jakarta')) \
+             AND a.checked_out_at > ((a.attendance_date+1+(a.shift_snapshot->>'ends_at')::time+make_interval(mins=>a.checkout_grace_minutes)) AT TIME ZONE COALESCE(a.attendance_timezone,'Asia/Jakarta')) \
            UNION ALL \
            SELECT 'abnormal_duration',a.id,u.full_name,a.attendance_date::text,a.checked_out_at::text, \
                   'Durasi kerja melewati batas abnormal shift.' FROM attendances a JOIN users u ON u.id=a.user_id \
@@ -1062,7 +1062,7 @@ async fn today_attendance_for(
                 COALESCE(attendances.session_index, 1::smallint), \
                 CASE WHEN attendances.checked_in_at IS NOT NULL AND attendances.checked_out_at IS NULL \
                      AND COALESCE((attendances.shift_snapshot->>'crosses_midnight')::boolean, shifts.crosses_midnight, false) \
-                     THEN to_char(((attendances.attendance_date + COALESCE((attendances.shift_snapshot->>'ends_at')::time, shifts.ends_at) + make_interval(mins => attendances.checkout_grace_minutes)) AT TIME ZONE COALESCE(attendances.attendance_timezone, companies.timezone)), 'YYYY-MM-DD HH24:MI') END \
+                     THEN to_char((attendances.attendance_date + 1 + COALESCE((attendances.shift_snapshot->>'ends_at')::time, shifts.ends_at) + make_interval(mins => attendances.checkout_grace_minutes)), 'YYYY-MM-DD HH24:MI') END \
          FROM companies \
          LEFT JOIN LATERAL ( \
              SELECT a.* FROM attendances a \
@@ -1070,9 +1070,9 @@ async fn today_attendance_for(
              LEFT JOIN shifts prior_shift ON prior_shift.id=prior_assignment.shift_id \
              WHERE a.company_id=companies.id AND a.user_id=$1 AND ( \
                  a.attendance_date=(NOW() AT TIME ZONE COALESCE(a.attendance_timezone,companies.timezone))::date \
-                 OR (a.attendance_date=(NOW() AT TIME ZONE COALESCE(a.attendance_timezone,companies.timezone))::date-1 AND a.checked_out_at IS NULL \
+                 OR (a.attendance_date<(NOW() AT TIME ZONE COALESCE(a.attendance_timezone,companies.timezone))::date AND a.checked_out_at IS NULL \
                      AND COALESCE((a.shift_snapshot->>'crosses_midnight')::boolean, prior_shift.crosses_midnight, false) \
-                     AND NOW() <= ((a.attendance_date + COALESCE((a.shift_snapshot->>'ends_at')::time, prior_shift.ends_at) + make_interval(mins => a.checkout_grace_minutes)) AT TIME ZONE COALESCE(a.attendance_timezone, companies.timezone))) \
+                     AND NOW() <= ((a.attendance_date + 1 + COALESCE((a.shift_snapshot->>'ends_at')::time, prior_shift.ends_at) + make_interval(mins => a.checkout_grace_minutes)) AT TIME ZONE COALESCE(a.attendance_timezone, companies.timezone))) \
              ) ORDER BY a.attendance_date DESC, a.session_index DESC LIMIT 1 \
          ) attendances ON TRUE \
          LEFT JOIN shift_assignments ON shift_assignments.company_id = companies.id \
@@ -1092,7 +1092,7 @@ async fn today_attendance_for(
          WHERE a.company_id=$1 AND a.user_id=$2 AND a.checked_in_at IS NOT NULL AND a.checked_out_at IS NULL \
            AND a.attendance_date < (NOW() AT TIME ZONE COALESCE(a.attendance_timezone,c.timezone))::date \
            AND NOT COALESCE((COALESCE((a.shift_snapshot->>'crosses_midnight')::boolean, false) \
-                    AND NOW() <= ((a.attendance_date + (a.shift_snapshot->>'ends_at')::time + make_interval(mins => a.checkout_grace_minutes)) AT TIME ZONE COALESCE(a.attendance_timezone,c.timezone))), false) \
+                    AND NOW() <= ((a.attendance_date + 1 + (a.shift_snapshot->>'ends_at')::time + make_interval(mins => a.checkout_grace_minutes)) AT TIME ZONE COALESCE(a.attendance_timezone,c.timezone))), false) \
          ORDER BY a.attendance_date DESC, a.session_index DESC LIMIT 1",
     )
     .bind(company_id)
@@ -1272,9 +1272,9 @@ async fn check_out(
              JOIN companies c ON c.id=a.company_id \
              WHERE a.company_id=$1 AND a.user_id=$2 AND a.checked_in_at IS NOT NULL AND a.checked_out_at IS NULL AND ( \
                  a.attendance_date=(NOW() AT TIME ZONE COALESCE(a.attendance_timezone,c.timezone))::date \
-                 OR (a.attendance_date=(NOW() AT TIME ZONE COALESCE(a.attendance_timezone,c.timezone))::date-1 \
+                 OR (a.attendance_date<(NOW() AT TIME ZONE COALESCE(a.attendance_timezone,c.timezone))::date \
                      AND COALESCE((a.shift_snapshot->>'crosses_midnight')::boolean, false) \
-                     AND NOW() <= ((a.attendance_date + (a.shift_snapshot->>'ends_at')::time + make_interval(mins => a.checkout_grace_minutes)) AT TIME ZONE COALESCE(a.attendance_timezone,c.timezone))) \
+                     AND NOW() <= ((a.attendance_date + 1 + (a.shift_snapshot->>'ends_at')::time + make_interval(mins => a.checkout_grace_minutes)) AT TIME ZONE COALESCE(a.attendance_timezone,c.timezone))) \
              ) ORDER BY a.attendance_date DESC, a.session_index DESC LIMIT 1 FOR UPDATE",
     )
     .bind(context.company_id)

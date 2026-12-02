@@ -187,6 +187,48 @@ try {
 	assert.equal(sql(`SELECT count(*) FROM attendances WHERE id='${acceptedIn.attendance_id}' AND checked_out_at > checked_in_at`),'1');
 	assert.equal((await call('/v1/devices/sync/offline-attendance',login.cookie)).body.find((item:any)=>item.id===pendingOut.id).review_note,'Verified checkout');
 
+	// A previous-day overnight shift remains eligible until its end time on the next day.
+	const nightEmail=`${crypto.randomUUID()}@example.test`;
+	const nightUser=(await call('/v1/admin/employees',owner.cookie,{...employeeDraft,email:nightEmail,employee_code:'NIGHT-TEST'},201)).body;
+	users.push(nightUser.id);
+	const nightLogin=await call('/v1/auth/login','',{email:nightEmail,password:employeeDraft.password});
+	const nightId=crypto.randomUUID();
+	sql(`INSERT INTO attendances(id,company_id,user_id,attendance_date,checked_in_at,attendance_timezone,work_mode,shift_snapshot,checkout_grace_minutes,check_in_policy_snapshot) SELECT '${nightId}',c.id,'${nightUser.id}',(now() AT TIME ZONE c.timezone)::date-1,(((now() AT TIME ZONE c.timezone)::date-1)+time '23:59:59') AT TIME ZONE c.timezone,c.timezone,'wfh',jsonb_build_object('name','Night fixture','starts_at','23:59:59.999999','ends_at','23:59:59','crosses_midnight',true),0,jsonb_build_object('mode','wfh','wfh_approved',true) FROM companies c WHERE c.id='${owner.company}'`);
+	const expectedDeadline=sql(`SELECT to_char((now() AT TIME ZONE timezone)::date,'YYYY-MM-DD')||' 23:59' FROM companies WHERE id='${owner.company}'`);
+	const nightToday=(await call('/v1/attendance/today',nightLogin.cookie)).body;
+	assert.equal(nightToday.status,'checked_in'); assert.equal(nightToday.checkout_deadline,expectedDeadline); assert.equal(nightToday.requires_correction,false);
+	await call('/v1/attendance/check-out',nightLogin.cookie,{mode:'wfh',qr_token:'',latitude:-6.2,longitude:106.8});
+	assert.equal(sql(`SELECT count(*) FROM attendances WHERE id='${nightId}' AND checked_out_at > checked_in_at`),'1');
+	assert(!(await call('/v1/admin/attendance-exceptions',owner.cookie)).body.some((row:any)=>row.id===nightId&&row.kind==='late_checkout'));
+	// The offline reviewer uses the same previous-day recovery boundary.
+	sql(`DELETE FROM attendances WHERE id='${nightId}'; INSERT INTO attendances(id,company_id,user_id,attendance_date,checked_in_at,attendance_timezone,work_mode,shift_snapshot,checkout_grace_minutes) SELECT '${nightId}',c.id,'${nightUser.id}',(now() AT TIME ZONE c.timezone)::date-1,(((now() AT TIME ZONE c.timezone)::date-1)+time '23:59:59') AT TIME ZONE c.timezone,c.timezone,'onsite',jsonb_build_object('starts_at','23:59:59.999999','ends_at','23:59:59','crosses_midnight',true),0 FROM companies c WHERE c.id='${owner.company}'`);
+	const nightDeviceKey=`night-${crypto.randomUUID()}`;
+	const nightDevice=(await call('/v1/devices/sync/register',nightLogin.cookie,{device_key:nightDeviceKey})).body;
+	const nightEvidence=(await call('/v1/devices/sync/offline-attendance',nightLogin.cookie,{device_key:nightDeviceKey,credential:nightDevice.credential,idempotency_key:crypto.randomUUID(),action:'check_out',captured_at:new Date().toISOString(),latitude:-6.2,longitude:106.8,accuracy_meters:10,qr_token:qrLocation.qr_token})).body;
+	const nightReviewed=(await call(`/v1/admin/attendance/offline-evidence/${nightEvidence.id}/review`,owner.cookie,{decision:'accept',note:'Night checkout verified'})).body;
+	assert.equal(nightReviewed.attendance_id,nightId);
+	assert.equal(sql(`SELECT count(*) FROM attendances WHERE id='${nightId}' AND checked_out_at > checked_in_at`),'1');
+	// A long allowed grace period can extend into the second day after check-in.
+	const graceId=crypto.randomUUID();
+	sql(`INSERT INTO attendances(id,company_id,user_id,attendance_date,checked_in_at,attendance_timezone,work_mode,shift_snapshot,checkout_grace_minutes,check_in_policy_snapshot) SELECT '${graceId}',c.id,'${nightUser.id}',(now() AT TIME ZONE c.timezone)::date-2,(((now() AT TIME ZONE c.timezone)::date-2)+time '23:59:59') AT TIME ZONE c.timezone,c.timezone,'wfh',jsonb_build_object('name','Long grace','ends_at','23:59:59','crosses_midnight',true),1440,jsonb_build_object('mode','wfh','wfh_approved',true) FROM companies c WHERE c.id='${owner.company}'`);
+	const graceToday=(await call('/v1/attendance/today',nightLogin.cookie)).body;
+	assert.equal(graceToday.status,'checked_in'); assert.equal(graceToday.checkout_deadline,expectedDeadline); assert.equal(graceToday.requires_correction,false);
+	await call('/v1/attendance/check-out',nightLogin.cookie,{mode:'wfh',qr_token:'',latitude:-6.2,longitude:106.8});
+	assert.equal(sql(`SELECT count(*) FROM attendances WHERE id='${graceId}' AND checked_out_at IS NOT NULL`),'1');
+	sql(`DELETE FROM attendances WHERE id='${graceId}'; INSERT INTO attendances(id,company_id,user_id,attendance_date,checked_in_at,attendance_timezone,work_mode,shift_snapshot,checkout_grace_minutes) SELECT '${graceId}',c.id,'${nightUser.id}',(now() AT TIME ZONE c.timezone)::date-2,(((now() AT TIME ZONE c.timezone)::date-2)+time '23:59:59') AT TIME ZONE c.timezone,c.timezone,'onsite',jsonb_build_object('ends_at','23:59:59','crosses_midnight',true),1440 FROM companies c WHERE c.id='${owner.company}'`);
+	const graceEvidence=(await call('/v1/devices/sync/offline-attendance',nightLogin.cookie,{device_key:nightDeviceKey,credential:nightDevice.credential,idempotency_key:crypto.randomUUID(),action:'check_out',captured_at:new Date().toISOString(),latitude:-6.2,longitude:106.8,accuracy_meters:10,qr_token:qrLocation.qr_token})).body;
+	const graceReviewed=(await call(`/v1/admin/attendance/offline-evidence/${graceEvidence.id}/review`,owner.cookie,{decision:'accept',note:'Extended grace verified'})).body;
+	assert.equal(graceReviewed.attendance_id,graceId);
+	const expiredId=crypto.randomUUID();
+	sql(`INSERT INTO attendances(id,company_id,user_id,attendance_date,checked_in_at,attendance_timezone,work_mode,shift_snapshot,checkout_grace_minutes,check_in_policy_snapshot) SELECT '${expiredId}',c.id,'${nightUser.id}',(now() AT TIME ZONE c.timezone)::date-3,(((now() AT TIME ZONE c.timezone)::date-3)+time '23:59:59') AT TIME ZONE c.timezone,c.timezone,'onsite',jsonb_build_object('ends_at','00:00:00','crosses_midnight',true),0,jsonb_build_object('mode','onsite') FROM companies c WHERE c.id='${owner.company}'`);
+	assert.equal((await call('/v1/attendance/today',nightLogin.cookie)).body.requires_correction,true);
+	await call('/v1/attendance/check-out',nightLogin.cookie,{mode:'onsite',qr_token:qrLocation.qr_token,latitude:-6.2,longitude:106.8},400);
+	const expiredEvidence=(await call('/v1/devices/sync/offline-attendance',nightLogin.cookie,{device_key:nightDeviceKey,credential:nightDevice.credential,idempotency_key:crypto.randomUUID(),action:'check_out',captured_at:new Date().toISOString(),latitude:-6.2,longitude:106.8,accuracy_meters:10,qr_token:qrLocation.qr_token})).body;
+	await call(`/v1/admin/attendance/offline-evidence/${expiredEvidence.id}/review`,owner.cookie,{decision:'accept',note:'After recovery deadline'},409);
+	await call(`/v1/admin/attendance/offline-evidence/${expiredEvidence.id}/review`,owner.cookie,{decision:'reject',note:'Outside recovery window'});
+	sql(`UPDATE attendances SET checked_out_at=now() WHERE id='${expiredId}'`);
+	assert((await call('/v1/admin/attendance-exceptions',owner.cookie)).body.some((row:any)=>row.id===expiredId&&row.kind==='late_checkout'));
+
 	await call('/v1/attendance/check-in', foreign.cookie, {
 		latitude: -6.2, longitude: 106.8, qr_token: qrLocation.qr_token
 	}, 400);
