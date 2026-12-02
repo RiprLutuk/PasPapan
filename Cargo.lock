@@ -1130,6 +1130,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "ttf-parser",
+ "uuid",
  "webpki-roots 1.0.11",
 ]
 

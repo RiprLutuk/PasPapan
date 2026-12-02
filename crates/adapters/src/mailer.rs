@@ -6,7 +6,6 @@
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -164,11 +163,7 @@ impl Mailer {
         validate_address(&self.config.from_address)?;
         validate_address(&message.to_address)?;
 
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
-            .as_millis();
-        let message_id = format!("<paspapan-{now_ms}@paspapan.app>");
+        let message_id = format!("<paspapan-{}@paspapan.app>", uuid::Uuid::now_v7());
         let raw_mime = format_mime_message(&self.config, message, &message_id);
 
         match self.config.driver {
@@ -290,9 +285,19 @@ impl Mailer {
             .collect();
         let file_name = format!("{safe_id}.eml");
         let full_path = self.config.local_spool_dir.join(&file_name);
-        tokio::fs::write(&full_path, raw_mime.as_bytes())
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options
+            .open(&full_path)
             .await
-            .map_err(|e| format!("failed to write spooled email: {e}"))?;
+            .map_err(|e| format!("failed to create spooled email: {e}"))?;
+        if let Err(error) = file.write_all(raw_mime.as_bytes()).await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&full_path).await;
+            return Err(format!("failed to write spooled email: {error}"));
+        }
 
         Ok(MailDeliveryReceipt {
             driver: "local",
@@ -616,8 +621,8 @@ mod tests {
     async fn local_mailer_spools_multipart_eml_and_strips_crlf_injection() {
         let temp_dir = std::env::temp_dir().join(format!(
             "paspapan-mail-test-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
@@ -652,6 +657,49 @@ mod tests {
         assert!(!saved.contains("\r\nBcc:"));
         assert_eq!(Mailer::spooled_messages_count(&temp_dir), 1);
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_local_delivery_preserves_every_message_and_restricts_permissions() {
+        let spool = std::env::temp_dir().join(format!(
+            "paspapan-mail-concurrency-{}",
+            uuid::Uuid::now_v7()
+        ));
+        let mut config = webhook_test_config(String::new());
+        config.driver = MailDriver::Local;
+        config.local_spool_dir = spool.clone();
+        let mailer = Mailer::new(config);
+        let mut jobs = Vec::new();
+        for index in 0..100 {
+            let mailer = mailer.clone();
+            jobs.push(tokio::spawn(async move {
+                let message = build_password_reset_email(
+                    &format!("User {index}"),
+                    "recipient@example.test",
+                    "https://example.test/reset",
+                    30,
+                );
+                mailer.send(&message).await.unwrap()
+            }));
+        }
+        let mut paths = std::collections::HashSet::new();
+        for job in jobs {
+            let path = job.await.unwrap().spool_path.unwrap();
+            assert!(
+                paths.insert(path.clone()),
+                "each delivery must have its own file"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(path).unwrap().permissions().mode() & 0o077,
+                    0
+                );
+            }
+        }
+        assert_eq!(Mailer::spooled_messages_count(&spool), 100);
+        tokio::fs::remove_dir_all(spool).await.unwrap();
     }
 
     #[tokio::test]
