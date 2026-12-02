@@ -83,6 +83,35 @@ async fn purge_collaboration_events(pool: &PgPool) -> Result<u64, sqlx::Error> {
     Ok(result.rows_affected())
 }
 
+async fn password_reset_is_current(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    company_id: Uuid,
+    payload: &Value,
+) -> Result<bool, sqlx::Error> {
+    // Events produced by older releases lack token_id and retain their original behavior.
+    let Some(token_id) = payload.get("token_id") else {
+        return Ok(true);
+    };
+    let Some(token_id) = token_id
+        .as_str()
+        .and_then(|value| Uuid::parse_str(value).ok())
+    else {
+        return Ok(false);
+    };
+    let Some(user_id) = payload
+        .get("user_id")
+        .and_then(Value::as_str)
+        .and_then(|value| Uuid::parse_str(value).ok())
+    else {
+        return Ok(false);
+    };
+    let Some(email) = payload.get("email").and_then(Value::as_str) else {
+        return Ok(false);
+    };
+    sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM password_reset_tokens t JOIN users u ON u.id=t.user_id JOIN company_memberships m ON m.company_id=t.company_id AND m.user_id=t.user_id WHERE t.id=$1 AND t.company_id=$2 AND t.user_id=$3 AND t.used_at IS NULL AND t.expires_at>now() AND u.status='active' AND u.email=$4 AND m.employment_status='active')")
+        .bind(token_id).bind(company_id).bind(user_id).bind(email).fetch_one(&mut **tx).await
+}
+
 async fn enqueue_due_reports(pool: &PgPool) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     let rows=sqlx::query_as::<_,(Uuid,Uuid,String,String,String,String)>("SELECT id,company_id,report_key,format,frequency,recipient_email FROM report_schedules WHERE is_active AND next_run_at<=NOW() FOR UPDATE SKIP LOCKED").fetch_all(&mut *tx).await?;
@@ -252,8 +281,16 @@ async fn process_pending_outbox(pool: &PgPool, mailer: &Mailer) -> Result<usize,
                     .get("reset_url")
                     .and_then(Value::as_str)
                     .unwrap_or("https://paspapan.app/forgot-password");
-                let message = build_password_reset_email(full_name, email, reset_url, 30);
-                mailer.send_with_key(&message, Some(&id.to_string())).await
+                if password_reset_is_current(&mut tx, company_id, &payload).await? {
+                    let message = build_password_reset_email(full_name, email, reset_url, 30);
+                    mailer.send_with_key(&message, Some(&id.to_string())).await
+                } else {
+                    Ok(paspapan_adapters::mailer::MailDeliveryReceipt {
+                        driver: mailer.driver_name(),
+                        message_id: format!("reset-expired-or-used-{id}"),
+                        spool_path: None,
+                    })
+                }
             }
             "people.employee_created" => {
                 let email = payload
@@ -430,6 +467,39 @@ mod report_csv_tests {
         .execute(&pool)
         .await
         .unwrap();
+        let reset_id = uuid::Uuid::now_v7();
+        let reset_payload = serde_json::json!({"token_id":reset_id,"user_id":user,"email":format!("{user}@example.test")});
+        let mut reset_tx = pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO password_reset_tokens(id,company_id,user_id,token_hash,expires_at) VALUES($1,$2,$3,$4,now()+interval '30 minutes')")
+            .bind(reset_id).bind(company).bind(user).bind(format!("fixture-{reset_id}")).execute(&mut *reset_tx).await.unwrap();
+        assert!(
+            super::password_reset_is_current(&mut reset_tx, company, &reset_payload)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !super::password_reset_is_current(&mut reset_tx, uuid::Uuid::now_v7(), &reset_payload)
+                .await
+                .unwrap()
+        );
+        let wrong_email =
+            serde_json::json!({"token_id":reset_id,"user_id":user,"email":"old@example.test"});
+        assert!(
+            !super::password_reset_is_current(&mut reset_tx, company, &wrong_email)
+                .await
+                .unwrap()
+        );
+        sqlx::query("UPDATE password_reset_tokens SET used_at=now() WHERE id=$1")
+            .bind(reset_id)
+            .execute(&mut *reset_tx)
+            .await
+            .unwrap();
+        assert!(
+            !super::password_reset_is_current(&mut reset_tx, company, &reset_payload)
+                .await
+                .unwrap()
+        );
+        reset_tx.rollback().await.unwrap();
         sqlx::query("INSERT INTO attendances(id,company_id,user_id,attendance_date,checked_in_at) VALUES($1,$2,$3,current_date,now())").bind(uuid::Uuid::now_v7()).bind(company).bind(user).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO legacy_attendance_imports(company_id,source_label,source_company_id,source_attendance_id,source_user_id,user_id,source_timezone,source_record) VALUES($1,'fixture',1,'sick-1','legacy-user',$2,'Asia/Jakarta',jsonb_build_object('date','2025-01-02','status','sick','note','=unsafe note'))").bind(company).bind(user).execute(&pool).await.unwrap();
         let attachment = super::scheduled_report_attachment(&pool, company, "attendance", "csv")

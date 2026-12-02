@@ -670,6 +670,15 @@ try {
 	for(const stage of ['manager','admin'])await call(`/v1/requests/${swap.id}/${stage}-decision`,admin.cookie,{decision:'approved'},204);
 	assert.equal(sql(`SELECT shift_id FROM shift_assignments WHERE company_id='${admin.company}' AND user_id='${employee.id}' AND work_date='2026-12-07'`),afternoon.id);
 	assert.equal(sql(`SELECT shift_id FROM shift_assignments WHERE company_id='${admin.company}' AND user_id='${colleague.id}' AND work_date='2026-12-07'`),morning.id);
+	// Delivery must happen only after the reset token and outbox event commit together.
+	await call('/v1/auth/password-reset','',{email:colleagueEmail},204);
+	const resetEvent=JSON.parse(sql(`SELECT json_build_object('payload',payload,'pending',processed_at IS NULL) FROM outbox_events WHERE company_id='${admin.company}' AND event_type='auth.password_reset_requested' AND payload->>'user_id'='${colleague.id}' ORDER BY created_at DESC LIMIT 1`));
+	assert.equal(resetEvent.pending,true);
+	assert.equal(sql(`SELECT count(*) FROM password_reset_tokens WHERE id='${resetEvent.payload.token_id}' AND company_id='${admin.company}' AND user_id='${colleague.id}' AND used_at IS NULL AND expires_at>now()`),'1');
+	const resetToken=new URL(resetEvent.payload.reset_url).searchParams.get('token');
+	assert(resetToken);
+	await call('/v1/auth/password-reset/confirm','',{token:resetToken,new_password:'operations-new-password-123'},204);
+	await call('/v1/auth/password-reset/confirm','',{token:resetToken,new_password:'operations-new-password-123'},400);
 	const resetEmail=`${crypto.randomUUID()}@example.test`;
 	for(let attempt=0;attempt<5;attempt++)await call('/v1/auth/password-reset','',{email:resetEmail},204);
 	await call('/v1/auth/password-reset','',{email:resetEmail},429);

@@ -148,7 +148,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect::<Result<Vec<_>, _>>()?;
     let pool = paspapan_adapters::connect(&database_url).await?;
     let storage = paspapan_adapters::storage::ObjectStorage::from_env()?;
-    let mailer = paspapan_adapters::mailer::Mailer::from_env();
     let api_internal_key = paspapan_adapters::env_var("API_INTERNAL_KEY")
         .ok()
         .map(|value| value.trim().to_owned())
@@ -207,7 +206,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         dummy_password_hash: hash_password("paspapan-invalid-login-baseline")
             .map_err(|_| "could not initialize password verification")?,
         storage,
-        mailer,
+        mailer: paspapan_adapters::mailer::Mailer::from_env(),
         traffic: traffic::Traffic::default(),
         collaboration_events,
     };
@@ -810,11 +809,12 @@ async fn request_password_reset(
             .unwrap_or("http://127.0.0.1:4173");
         let reset_url = format!("{primary_origin}/reset-password?token={reset_token}");
 
+        let reset_token_id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO password_reset_tokens (id, company_id, user_id, token_hash, expires_at) \
              VALUES ($1, $2, $3, $4, NOW() + INTERVAL '30 minutes')",
         )
-        .bind(Uuid::now_v7())
+        .bind(reset_token_id)
         .bind(company_id)
         .bind(user_id)
         .bind(&token_hash)
@@ -825,7 +825,7 @@ async fn request_password_reset(
         let outbox_id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO outbox_events (id, company_id, event_type, payload) \
-             VALUES ($1, $2, 'auth.password_reset_requested', jsonb_build_object('user_id', $3, 'full_name', $4, 'email', $5, 'reset_url', $6))",
+             VALUES ($1, $2, 'auth.password_reset_requested', jsonb_build_object('user_id', $3, 'full_name', $4, 'email', $5, 'reset_url', $6, 'token_id', $7))",
         )
         .bind(outbox_id)
         .bind(company_id)
@@ -833,6 +833,7 @@ async fn request_password_reset(
         .bind(&full_name)
         .bind(&email)
         .bind(&reset_url)
+        .bind(reset_token_id)
         .execute(&mut *transaction)
         .await
         .map_err(database_error)?;
@@ -861,23 +862,6 @@ async fn request_password_reset(
         .execute(&mut *transaction)
         .await
         .map_err(database_error)?;
-
-        let mail = paspapan_adapters::mailer::build_password_reset_email(
-            &full_name, &email, &reset_url, 30,
-        );
-        if state
-            .mailer
-            .send_with_key(&mail, Some(&outbox_id.to_string()))
-            .await
-            .is_ok()
-        {
-            let _ = sqlx::query(
-                "UPDATE outbox_events SET processed_at = NOW(), attempts = 1 WHERE id = $1",
-            )
-            .bind(outbox_id)
-            .execute(&mut *transaction)
-            .await;
-        }
     }
 
     transaction.commit().await.map_err(database_error)?;
