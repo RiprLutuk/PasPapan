@@ -253,7 +253,7 @@ async fn process_pending_outbox(pool: &PgPool, mailer: &Mailer) -> Result<usize,
                     .and_then(Value::as_str)
                     .unwrap_or("https://paspapan.app/forgot-password");
                 let message = build_password_reset_email(full_name, email, reset_url, 30);
-                mailer.send(&message).await
+                mailer.send_with_key(&message, Some(&id.to_string())).await
             }
             "people.employee_created" => {
                 let email = payload
@@ -269,7 +269,10 @@ async fn process_pending_outbox(pool: &PgPool, mailer: &Mailer) -> Result<usize,
                     .and_then(Value::as_str)
                     .unwrap_or("https://paspapan.app/login");
                 mailer
-                    .send(&build_account_ready_email(full_name, email, login_url))
+                    .send_with_key(
+                        &build_account_ready_email(full_name, email, login_url),
+                        Some(&id.to_string()),
+                    )
                     .await
             }
             "notification.email" => {
@@ -294,9 +297,12 @@ async fn process_pending_outbox(pool: &PgPool, mailer: &Mailer) -> Result<usize,
                         match row {
                             Some((name, email, title, body)) => {
                                 mailer
-                                    .send(&build_notification_email(
-                                        &name, &email, &title, &body, &app_url,
-                                    ))
+                                    .send_with_key(
+                                        &build_notification_email(
+                                            &name, &email, &title, &body, &app_url,
+                                        ),
+                                        Some(&id.to_string()),
+                                    )
                                     .await
                             }
                             None => Ok(paspapan_adapters::mailer::MailDeliveryReceipt {
@@ -353,7 +359,7 @@ async fn process_pending_outbox(pool: &PgPool, mailer: &Mailer) -> Result<usize,
                     } else {
                         ""
                     };
-                    mailer.send(&MailMessage{to_name:"Report recipient".to_owned(),to_address:email.to_owned(),subject:format!("PasPapan {key} report"),text_body:format!("Laporan {key} format {format} terlampir.{notice} Arsip dan jadwal dapat dikelola di: {url}"),html_body:format!("<p>Laporan <strong>{key}</strong> format <strong>{format}</strong> terlampir.{notice}</p><p><a href=\"{url}\">Buka Reports</a></p>"),attachments:vec![attachment]}).await
+                    mailer.send_with_key(&MailMessage{to_name:"Report recipient".to_owned(),to_address:email.to_owned(),subject:format!("PasPapan {key} report"),text_body:format!("Laporan {key} format {format} terlampir.{notice} Arsip dan jadwal dapat dikelola di: {url}"),html_body:format!("<p>Laporan <strong>{key}</strong> format <strong>{format}</strong> terlampir.{notice}</p><p><a href=\"{url}\">Buka Reports</a></p>"),attachments:vec![attachment]}, Some(&id.to_string())).await
                 }
             }
             _ => Ok(paspapan_adapters::mailer::MailDeliveryReceipt {

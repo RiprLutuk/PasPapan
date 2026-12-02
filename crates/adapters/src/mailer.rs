@@ -150,6 +150,15 @@ impl Mailer {
     }
 
     pub async fn send(&self, message: &MailMessage) -> Result<MailDeliveryReceipt, String> {
+        self.send_with_key(message, None).await
+    }
+
+    /// A stable outbox ID prevents repeated provider delivery when an acknowledgement is lost.
+    pub async fn send_with_key(
+        &self,
+        message: &MailMessage,
+        key: Option<&str>,
+    ) -> Result<MailDeliveryReceipt, String> {
         validate_address(&self.config.from_address)?;
         validate_address(&message.to_address)?;
 
@@ -174,13 +183,87 @@ impl Mailer {
                     ))
                 }
             },
-            MailDriver::Webhook => {
-                // Spool locally alongside webhook config verification
-                let mut receipt = self.write_local_spool(&message_id, &raw_mime).await?;
-                receipt.driver = "webhook";
-                Ok(receipt)
-            }
+            MailDriver::Webhook => self.send_webhook(message, key).await,
         }
+    }
+
+    async fn send_webhook(
+        &self,
+        message: &MailMessage,
+        key: Option<&str>,
+    ) -> Result<MailDeliveryReceipt, String> {
+        let endpoint = reqwest::Url::parse(&self.config.webhook_endpoint)
+            .map_err(|_| "invalid mail API endpoint".to_owned())?;
+        let local_test = cfg!(test)
+            && endpoint.scheme() == "http"
+            && matches!(
+                endpoint.host_str(),
+                Some("127.0.0.1") | Some("localhost") | Some("::1")
+            );
+        if (endpoint.scheme() != "https" && !local_test)
+            || endpoint.host_str().is_none()
+            || !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+        {
+            return Err("mail API endpoint must use HTTPS without embedded credentials".to_owned());
+        }
+        if self.config.webhook_api_key.trim().is_empty() {
+            return Err("mail API key is not configured".to_owned());
+        }
+        let attachments: Vec<_> = message
+            .attachments
+            .iter()
+            .map(|a| serde_json::json!({"filename":a.filename,"content":BASE64.encode(&a.bytes)}))
+            .collect();
+        let payload = serde_json::json!({"from":self.config.from_address,"to":[message.to_address],"subject":message.subject,"text":message.text_body,"html":message.html_body,"attachments":attachments});
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .map_err(|_| "failed to initialize mail API client".to_owned())?;
+        let mut request = client
+            .post(endpoint)
+            .bearer_auth(self.config.webhook_api_key.trim())
+            .json(&payload);
+        if let Some(key) = key {
+            request = request.header("Idempotency-Key", key);
+        }
+        let mut response = request
+            .send()
+            .await
+            .map_err(|_| "mail API request failed".to_owned())?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "mail API returned HTTP {}",
+                response.status().as_u16()
+            ));
+        }
+        if response.content_length().is_some_and(|len| len > 65_536) {
+            return Err("mail API response too large".to_owned());
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| "failed to read mail API response".to_owned())?
+        {
+            if body.len().saturating_add(chunk.len()) > 65_536 {
+                return Err("mail API response too large".to_owned());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let body: serde_json::Value =
+            serde_json::from_slice(&body).map_err(|_| "invalid mail API response".to_owned())?;
+        let id = body
+            .get("id")
+            .and_then(|value| value.as_str())
+            .filter(|id| !id.is_empty() && id.len() <= 256)
+            .ok_or_else(|| "mail API response has no delivery ID".to_owned())?;
+        Ok(MailDeliveryReceipt {
+            driver: "webhook",
+            message_id: id.to_owned(),
+            spool_path: None,
+        })
     }
 
     async fn write_local_spool(
@@ -560,6 +643,130 @@ mod tests {
         assert!(!saved.contains("\r\nBcc:"));
         assert_eq!(Mailer::spooled_messages_count(&temp_dir), 1);
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+
+    fn webhook_test_config(endpoint: String) -> MailConfig {
+        MailConfig {
+            driver: MailDriver::Webhook,
+            from_name: "Test".into(),
+            from_address: "sender@example.test".into(),
+            local_spool_dir: PathBuf::new(),
+            smtp_host: String::new(),
+            smtp_port: 0,
+            smtp_username: String::new(),
+            smtp_password: String::new(),
+            smtp_starttls: false,
+            webhook_endpoint: endpoint,
+            webhook_api_key: "test-key".into(),
+        }
+    }
+
+    async fn mock_mail_api(
+        status: &str,
+        response: &str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/emails", listener.local_addr().unwrap());
+        let status = status.to_owned();
+        let response = response.to_owned();
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            loop {
+                let n = socket.read(&mut buffer).await.unwrap();
+                assert!(n > 0);
+                data.extend_from_slice(&buffer[..n]);
+                if let Some(pos) = data.windows(4).position(|x| x == b"\r\n\r\n") {
+                    let header = String::from_utf8_lossy(&data[..pos]);
+                    let length: usize = header
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length: ")
+                                .and_then(|n| n.parse().ok())
+                        })
+                        .unwrap();
+                    if data.len() >= pos + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            String::from_utf8(data).unwrap()
+        });
+        (endpoint, task)
+    }
+
+    #[tokio::test]
+    async fn webhook_really_posts_attachment_and_requires_provider_acceptance() {
+        let (endpoint, captured) = mock_mail_api("200 OK", r#"{"id":"provider-123"}"#).await;
+        let mailer = Mailer::new(webhook_test_config(endpoint));
+        let mut message = build_password_reset_email(
+            "User",
+            "recipient@example.test",
+            "https://example.test/reset",
+            30,
+        );
+        message.attachments.push(MailAttachment {
+            filename: "report.csv".into(),
+            content_type: "text/csv".into(),
+            bytes: b"name,value".to_vec(),
+        });
+        let receipt = mailer
+            .send_with_key(&message, Some("outbox-123"))
+            .await
+            .unwrap();
+        assert_eq!(receipt.message_id, "provider-123");
+        assert_eq!(receipt.driver, "webhook");
+        assert!(receipt.spool_path.is_none());
+        let request = captured.await.unwrap();
+        let lower = request.to_ascii_lowercase();
+        assert!(lower.contains("authorization: bearer test-key"));
+        assert!(lower.contains("idempotency-key: outbox-123"));
+        let body: serde_json::Value =
+            serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["to"][0], "recipient@example.test");
+        assert_eq!(body["attachments"][0]["content"], "bmFtZSx2YWx1ZQ==");
+        let (endpoint, captured) =
+            mock_mail_api("503 Service Unavailable", r#"{"message":"failed"}"#).await;
+        let error = Mailer::new(webhook_test_config(endpoint))
+            .send(&message)
+            .await
+            .unwrap_err();
+        assert!(error.contains("503"));
+        captured.await.unwrap();
+        let (endpoint, captured) = mock_mail_api("200 OK", r#"{}"#).await;
+        assert!(
+            Mailer::new(webhook_test_config(endpoint))
+                .send(&message)
+                .await
+                .unwrap_err()
+                .contains("no delivery ID")
+        );
+        captured.await.unwrap();
+        let config = webhook_test_config("http://example.test/emails".into());
+        assert!(
+            Mailer::new(config)
+                .send(&message)
+                .await
+                .unwrap_err()
+                .contains("HTTPS")
+        );
+        let mut config = webhook_test_config("https://example.test/emails".into());
+        config.webhook_api_key.clear();
+        assert!(
+            Mailer::new(config)
+                .send(&message)
+                .await
+                .unwrap_err()
+                .contains("not configured")
+        );
     }
 
     #[test]

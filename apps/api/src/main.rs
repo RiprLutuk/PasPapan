@@ -865,7 +865,12 @@ async fn request_password_reset(
         let mail = paspapan_adapters::mailer::build_password_reset_email(
             &full_name, &email, &reset_url, 30,
         );
-        if state.mailer.send(&mail).await.is_ok() {
+        if state
+            .mailer
+            .send_with_key(&mail, Some(&outbox_id.to_string()))
+            .await
+            .is_ok()
+        {
             let _ = sqlx::query(
                 "UPDATE outbox_events SET processed_at = NOW(), attempts = 1 WHERE id = $1",
             )
