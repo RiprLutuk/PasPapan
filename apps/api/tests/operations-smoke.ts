@@ -33,7 +33,14 @@ async function owner(label: string) {
 	return { cookie: result.cookie, company: session.company.id, id: session.user.id };
 }
 try {
+	const badRegistration={company_name:'Validation',company_slug:'validation-fixture',full_name:'Owner',email:'@',password:'valid-password-123'};
+	await call('/v1/auth/register','',badRegistration,400);
+	await call('/v1/auth/register','',{...badRegistration,email:'ok@example.test',company_slug:'invalid--slug'},400);
+	await call('/v1/auth/register','',{...badRegistration,email:'ok@example.test',password:'x'.repeat(1025)},400);
 	const admin = await owner('Admin'), foreign = await owner('Foreign');
+	await call('/v1/admin/employees',admin.cookie,{full_name:'Invalid',email:'@',password:'valid-password-123',employee_code:'INVALID'},400);
+	await call('/v1/admin/employees/import',admin.cookie,{rows:[{full_name:'Invalid',email:'a@@example.test',employee_code:'INVALID',password:'valid-password-123'}],dry_run:true},400);
+	await call('/v1/reports/schedules',admin.cookie,{report_key:'attendance',format:'csv',frequency:'weekly',recipient_email:'@'},400);
 	adminCookie=admin.cookie;foreignCookie=foreign.cookie;
 	const email = `${crypto.randomUUID()}@example.test`;
 	const employee = (await call('/v1/admin/employees', admin.cookie, { full_name: 'Operations Employee', email, password: 'operations-test-password-123', employee_code: 'OPS-EMP', manager_user_id: admin.id }, 201)).body;

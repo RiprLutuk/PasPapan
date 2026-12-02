@@ -2154,9 +2154,7 @@ async fn create_employee(
         || body.full_name.len() > 200
         || body.employee_code.trim().is_empty()
         || body.employee_code.len() > 80
-        || email.len() > 254
-        || !email.contains('@')
-        || email.chars().any(char::is_whitespace)
+        || !is_valid_email(&email)
         || body.password.len() < 12
         || body.password.len() > 1024
     {
@@ -2419,20 +2417,59 @@ fn validate_registration(request: &RegisterRequest) -> Result<(), ApiError> {
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
         && !slug.starts_with('-')
-        && !slug.ends_with('-');
+        && !slug.ends_with('-')
+        && !slug.contains("--");
 
     if request.company_name.trim().is_empty()
+        || request.company_name.len() > 200
         || request.full_name.trim().is_empty()
+        || request.full_name.len() > 200
         || !slug_is_valid
     {
         return Err(ApiError::BadRequest("invalid company or user details"));
     }
-    if !request.email.contains('@') || request.password.len() < 12 {
+    if !is_valid_email(&normalise_email(&request.email))
+        || !(12..=1024).contains(&request.password.len())
+    {
         return Err(ApiError::BadRequest(
             "email must be valid and password must be at least 12 characters",
         ));
     }
     Ok(())
+}
+
+/// Accept common ASCII mailbox addresses without claiming mailbox ownership or deliverability.
+fn is_valid_email(email: &str) -> bool {
+    if email.is_empty() || email.len() > 254 || !email.is_ascii() {
+        return false;
+    }
+    let Some((local, domain)) = email.split_once('@') else {
+        return false;
+    };
+    if local.is_empty()
+        || local.len() > 64
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || domain.is_empty()
+    {
+        return false;
+    }
+    if !local
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b".!#$%&'*+/=?^_`{|}~-".contains(&b))
+    {
+        return false;
+    }
+    domain.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 fn validate_coordinates(latitude: f64, longitude: f64) -> Result<(), ApiError> {
@@ -2788,6 +2825,31 @@ fn database_error(error: sqlx::Error) -> ApiError {
 mod tests {
     use super::*;
     use axum::http::HeaderMap;
+
+    #[test]
+    fn mailbox_validation_rejects_malformed_addresses() {
+        for email in [
+            "person@example.com",
+            "first.last+tag@sub-domain.example",
+            "user@localhost",
+        ] {
+            assert!(is_valid_email(email), "rejected {email}");
+        }
+        for email in [
+            "@",
+            "a@",
+            "@example.test",
+            "a@@example.test",
+            "a..b@example.test",
+            ".a@example.test",
+            "a@-example.test",
+            "a@example..test",
+            "a@exa mple.test",
+            "a@例.test",
+        ] {
+            assert!(!is_valid_email(email), "accepted {email}");
+        }
+    }
 
     #[test]
     fn month_values_require_four_digit_year_and_valid_month() {

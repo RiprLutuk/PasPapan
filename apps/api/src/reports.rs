@@ -305,8 +305,7 @@ pub async fn create_schedule(
         "attendance" | "payroll" | "leave" | "accounting" | "pos"
     ) || !matches!(b.format.as_str(), "csv" | "pdf")
         || !matches!(b.frequency.as_str(), "daily" | "weekly" | "monthly")
-        || !b.recipient_email.contains('@')
-        || b.recipient_email.len() > 320
+        || !is_valid_email(b.recipient_email.trim())
     {
         return Err(ApiError::BadRequest("invalid report schedule"));
     }

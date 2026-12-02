@@ -25,9 +25,7 @@ fn validate(row: &EmployeeImportRow) -> Result<String, ApiError> {
         || row.full_name.len() > 200
         || row.employee_code.trim().is_empty()
         || row.employee_code.len() > 80
-        || email.len() > 254
-        || !email.contains('@')
-        || email.chars().any(char::is_whitespace)
+        || !is_valid_email(&email)
         || row.password.len() < 12
         || row.password.len() > 1024
     {
