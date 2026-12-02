@@ -197,10 +197,17 @@ pub async fn leave_csv(
 ) -> Result<Response, ApiError> {
     let c = ctx(&s, &h).await?;
     require_report_domain(&c, "leave")?;
-    let rows=sqlx::query_as::<_,(String,String,String,String,String,String)>("SELECT u.full_name,u.email,r.starts_on::text,r.ends_on::text,r.status,r.reason FROM workforce_requests r JOIN users u ON u.id=r.user_id WHERE r.company_id=$1 AND r.kind='leave' ORDER BY r.created_at DESC LIMIT 10001").bind(c.company_id).fetch_all(&s.pool).await.map_err(database_error)?;
+    let rows = sqlx::query_as::<_, paspapan_adapters::report_access::LeaveExportRow>(
+        paspapan_adapters::report_access::LEAVE_EXPORT_SQL,
+    )
+    .bind(c.company_id)
+    .bind(10_001_i64)
+    .fetch_all(&s.pool)
+    .await
+    .map_err(database_error)?;
     Ok(csv_response(
         "leave-report.csv",
-        "employee,email,starts_on,ends_on,status,reason",
+        paspapan_adapters::report_access::LEAVE_EXPORT_HEADER,
         rows.into_iter()
             .map(|row| vec![row.0, row.1, row.2, row.3, row.4, row.5])
             .collect(),
@@ -212,10 +219,17 @@ pub async fn accounting_csv(
 ) -> Result<Response, ApiError> {
     let c = ctx(&s, &h).await?;
     require_report_domain(&c, "accounting")?;
-    let rows=sqlx::query_as::<_,(String,String,String,String,i64,i64,String)>("SELECT j.number,j.entry_date::text,j.reference,a.code,l.debit_cents,l.credit_cents,j.description FROM accounting_journals j JOIN accounting_journal_lines l ON l.journal_id=j.id JOIN accounting_accounts a ON a.id=l.account_id WHERE j.company_id=$1 AND j.status='posted' ORDER BY j.entry_date DESC,j.number LIMIT 10001").bind(c.company_id).fetch_all(&s.pool).await.map_err(database_error)?;
+    let rows = sqlx::query_as::<_, paspapan_adapters::report_access::AccountingExportRow>(
+        paspapan_adapters::report_access::ACCOUNTING_EXPORT_SQL,
+    )
+    .bind(c.company_id)
+    .bind(10_001_i64)
+    .fetch_all(&s.pool)
+    .await
+    .map_err(database_error)?;
     Ok(csv_response(
         "accounting-ledger.csv",
-        "journal,entry_date,reference,account,debit_cents,credit_cents,description",
+        paspapan_adapters::report_access::ACCOUNTING_EXPORT_HEADER,
         rows.into_iter()
             .map(|row| {
                 vec![

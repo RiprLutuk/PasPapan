@@ -127,8 +127,16 @@ async fn scheduled_report_attachment(
                 .bind(company_id).bind(1_001_i64).fetch_all(pool).await?;
             (paspapan_adapters::report_access::PAYROLL_EXPORT_HEADER, rows.into_iter().map(|r| serde_json::json!([r.0,r.1,r.2,r.3,r.4,r.5])).collect())
         },
-        "leave" => ("employee,starts_on,ends_on,status", sqlx::query_scalar::<_,serde_json::Value>("SELECT jsonb_build_array(u.full_name,r.starts_on::text,r.ends_on::text,r.status) FROM workforce_requests r JOIN users u ON u.id=r.user_id WHERE r.company_id=$1 AND r.kind='leave' ORDER BY r.created_at DESC LIMIT 1001").bind(company_id).fetch_all(pool).await?),
-        _ => ("journal,date,account,debit,credit", sqlx::query_scalar::<_,serde_json::Value>("SELECT jsonb_build_array(j.number,j.entry_date::text,a.code,l.debit_cents::text,l.credit_cents::text) FROM accounting_journals j JOIN accounting_journal_lines l ON l.journal_id=j.id JOIN accounting_accounts a ON a.id=l.account_id WHERE j.company_id=$1 AND j.status='posted' ORDER BY j.entry_date DESC LIMIT 1001").bind(company_id).fetch_all(pool).await?),
+        "leave" => {
+            let rows = sqlx::query_as::<_, paspapan_adapters::report_access::LeaveExportRow>(paspapan_adapters::report_access::LEAVE_EXPORT_SQL)
+                .bind(company_id).bind(1_001_i64).fetch_all(pool).await?;
+            (paspapan_adapters::report_access::LEAVE_EXPORT_HEADER, rows.into_iter().map(|r| serde_json::json!([r.0,r.1,r.2,r.3,r.4,r.5])).collect())
+        },
+        _ => {
+            let rows = sqlx::query_as::<_, paspapan_adapters::report_access::AccountingExportRow>(paspapan_adapters::report_access::ACCOUNTING_EXPORT_SQL)
+                .bind(company_id).bind(1_001_i64).fetch_all(pool).await?;
+            (paspapan_adapters::report_access::ACCOUNTING_EXPORT_HEADER, rows.into_iter().map(|r| serde_json::json!([r.0,r.1,r.2,r.3,r.4.to_string(),r.5.to_string(),r.6])).collect())
+        },
     };
     let mut rows: Vec<Vec<String>> = values
         .into_iter()
@@ -421,6 +429,53 @@ mod report_csv_tests {
         let attachment = super::scheduled_report_attachment(&pool, company, "attendance", "csv")
             .await
             .unwrap();
+        sqlx::query("INSERT INTO workforce_requests(id,company_id,user_id,kind,starts_on,ends_on,reason) VALUES(gen_random_uuid(),$1,$2,'leave','2025-03-01','2025-03-02','reason fixture')").bind(company).bind(user).execute(&pool).await.unwrap();
+        let account = uuid::Uuid::now_v7();
+        let journal = uuid::Uuid::now_v7();
+        sqlx::query("INSERT INTO accounting_accounts(id,company_id,code,name,account_type,normal_balance) VALUES($1,$2,'T-100','Test','asset','debit')").bind(account).bind(company).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO accounting_journals(id,company_id,number,entry_date,reference,description,created_by) VALUES($1,$2,'TEST-001','2025-03-01','REF-123','journal fixture',$3)").bind(journal).bind(company).bind(user).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO accounting_journal_lines(id,journal_id,account_id,debit_cents,credit_cents) VALUES(gen_random_uuid(),$1,$2,100,0),(gen_random_uuid(),$1,$2,0,100)").bind(journal).bind(account).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE accounting_journals SET status='posted' WHERE id=$1")
+            .bind(journal)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let leave_csv = super::scheduled_report_attachment(&pool, company, "leave", "csv")
+            .await
+            .unwrap();
+        let leave_text = String::from_utf8(leave_csv.bytes).unwrap();
+        assert!(
+            leave_text.contains(&format!("{user}@example.test"))
+                && leave_text.contains("reason fixture")
+        );
+        let accounting_csv =
+            super::scheduled_report_attachment(&pool, company, "accounting", "csv")
+                .await
+                .unwrap();
+        let accounting_text = String::from_utf8(accounting_csv.bytes).unwrap();
+        assert!(
+            accounting_text.contains("REF-123")
+                && accounting_text.contains("journal fixture")
+                && accounting_text.contains("T-100")
+        );
+        for (key, expected_header) in [
+            (
+                "leave",
+                paspapan_adapters::report_access::LEAVE_EXPORT_HEADER,
+            ),
+            (
+                "accounting",
+                paspapan_adapters::report_access::ACCOUNTING_EXPORT_HEADER,
+            ),
+        ] {
+            let report = super::scheduled_report_attachment(&pool, company, key, "csv")
+                .await
+                .unwrap();
+            assert_eq!(
+                String::from_utf8(report.bytes).unwrap().lines().next(),
+                Some(expected_header)
+            );
+        }
         let payroll = uuid::Uuid::now_v7();
         sqlx::query("INSERT INTO payroll_periods(id,company_id,period_start,period_end,status) VALUES($1,$2,'2025-01-01','2025-01-31','draft')").bind(payroll).bind(company).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO payroll_records(id,period_id,company_id,user_id,gross_amount,deduction_amount) VALUES($1,$2,$3,$4,1000,100)").bind(uuid::Uuid::now_v7()).bind(payroll).bind(company).bind(user).execute(&pool).await.unwrap();
@@ -630,6 +685,21 @@ mod report_csv_tests {
             .unwrap();
         sqlx::query("DELETE FROM payroll_periods WHERE company_id=$1")
             .bind(company)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM accounting_journal_lines WHERE journal_id=$1")
+            .bind(journal)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM accounting_journals WHERE id=$1")
+            .bind(journal)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM accounting_accounts WHERE id=$1")
+            .bind(account)
             .execute(&pool)
             .await
             .unwrap();

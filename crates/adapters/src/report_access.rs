@@ -27,6 +27,16 @@ pub const PAYROLL_EXPORT_HEADER: &str =
     "employee,email,period_start,period_end,period_status,net_amount";
 pub type PayrollExportRow = (String, String, String, String, String, String);
 
+/// Shared CSV exports keep scheduled and interactive reports consistent.
+pub const LEAVE_EXPORT_SQL: &str = "SELECT u.full_name,u.email,r.starts_on::text,r.ends_on::text,r.status,r.reason FROM workforce_requests r JOIN users u ON u.id=r.user_id WHERE r.company_id=$1 AND r.kind='leave' ORDER BY r.created_at DESC,r.id DESC LIMIT $2";
+pub const LEAVE_EXPORT_HEADER: &str = "employee,email,starts_on,ends_on,status,reason";
+pub type LeaveExportRow = (String, String, String, String, String, String);
+
+pub const ACCOUNTING_EXPORT_SQL: &str = "SELECT j.number,j.entry_date::text,j.reference,a.code,l.debit_cents,l.credit_cents,j.description FROM accounting_journals j JOIN accounting_journal_lines l ON l.journal_id=j.id JOIN accounting_accounts a ON a.id=l.account_id WHERE j.company_id=$1 AND j.status='posted' ORDER BY j.entry_date DESC,j.number,j.id,l.id LIMIT $2";
+pub const ACCOUNTING_EXPORT_HEADER: &str =
+    "journal,entry_date,reference,account,debit_cents,credit_cents,description";
+pub type AccountingExportRow = (String, String, String, String, i64, i64, String);
+
 pub fn required_capability(key: &str) -> Option<&'static str> {
     match key {
         "attendance" => Some("admin.attendances.view"),
