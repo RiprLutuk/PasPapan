@@ -176,11 +176,15 @@ try {
 	assert.equal(acceptedIn.status,'accepted');
 	const acceptedRetry=(await call('/v1/devices/sync/offline-attendance',login.cookie,nextOffline)).body; assert.equal(acceptedRetry.applied,true); assert.equal(acceptedRetry.attendance_id,acceptedIn.attendance_id);
 	assert.equal(sql(`SELECT count(*) FROM attendances WHERE id='${acceptedIn.attendance_id}' AND checked_in_at IS NOT NULL AND checked_out_at IS NULL`),'1');
+	const equalOut=(await call('/v1/devices/sync/offline-attendance',login.cookie,{...nextOffline,idempotency_key:crypto.randomUUID(),action:'check_out'})).body;
+	await call(`/v1/admin/attendance/offline-evidence/${equalOut.id}/review`,owner.cookie,{decision:'accept',note:'Same time as check-in'},409);
+	assert.equal(sql(`SELECT count(*) FROM attendances WHERE id='${acceptedIn.attendance_id}' AND checked_out_at IS NULL`),'1');
+	await call(`/v1/admin/attendance/offline-evidence/${equalOut.id}/review`,owner.cookie,{decision:'reject',note:'Zero-duration evidence'});
 	await Bun.sleep(30);
 	const pendingOut=(await call('/v1/devices/sync/offline-attendance',login.cookie,{...nextOffline,idempotency_key:crypto.randomUUID(),action:'check_out',captured_at:new Date().toISOString()})).body;
 	const acceptedOut=(await call(`/v1/admin/attendance/offline-evidence/${pendingOut.id}/review`,owner.cookie,{decision:'accept',note:'Verified checkout'})).body;
 	assert.equal(acceptedOut.attendance_id,acceptedIn.attendance_id);
-	assert.equal(sql(`SELECT count(*) FROM attendances WHERE id='${acceptedIn.attendance_id}' AND checked_out_at >= checked_in_at`),'1');
+	assert.equal(sql(`SELECT count(*) FROM attendances WHERE id='${acceptedIn.attendance_id}' AND checked_out_at > checked_in_at`),'1');
 	assert.equal((await call('/v1/devices/sync/offline-attendance',login.cookie)).body.find((item:any)=>item.id===pendingOut.id).review_note,'Verified checkout');
 
 	await call('/v1/attendance/check-in', foreign.cookie, {

@@ -94,7 +94,7 @@ worker menghapus bukti 72 jam setelah kedaluwarsa. Jam perangkat tetap merupakan
 bukti terpercaya atau izin otomatis untuk presensi offline.
 
 API bukti presensi offline memeriksa kredensial perangkat, pengulangan, QR, waktu yang diklaim,
-dan radius lokasi. Bukti yang lolos hanya menunggu tinjauan; belum mencatat presensi. Reviewer presensi dapat menerima atau menolak dengan catatan. Penerimaan memeriksa tabrakan sesi dan payroll terkunci sebelum mencatat presensi; antrean browser berlaku untuk halaman scan yang sudah terbuka dan perangkat yang sudah disiapkan.
+dan radius lokasi. Bukti yang lolos hanya menunggu tinjauan; belum mencatat presensi. Reviewer presensi dapat menerima atau menolak dengan catatan. Penerimaan memeriksa tabrakan sesi, memastikan check-out lebih lambat dari check-in, dan memeriksa payroll terkunci sebelum mencatat presensi; antrean browser berlaku untuk halaman scan yang sudah terbuka dan perangkat yang sudah disiapkan.
 
 Katalog POS mendukung perubahan SKU, nama, harga, dan status aktif dengan versi untuk mencegah
 timpa edit. Kasir mengirim harga yang ditampilkan; server menolak checkout bila harga berubah.
