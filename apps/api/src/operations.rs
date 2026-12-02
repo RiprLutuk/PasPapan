@@ -88,7 +88,7 @@ async fn member(
     let Some(user) = value else {
         return Ok(());
     };
-    let exists=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM company_memberships WHERE company_id=$1 AND user_id=$2 AND employment_status='active')").bind(company).bind(user).fetch_one(&mut **tx).await.map_err(database_error)?;
+    let exists=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM company_memberships m JOIN users u ON u.id=m.user_id WHERE m.company_id=$1 AND m.user_id=$2 AND m.employment_status='active' AND u.status='active')").bind(company).bind(user).fetch_one(&mut **tx).await.map_err(database_error)?;
     if exists {
         Ok(())
     } else {
@@ -105,7 +105,9 @@ async fn reference(
     let Some(id) = id else {
         return Ok(());
     };
-    let query = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE company_id=$1 AND id=$2)");
+    let query = format!(
+        "SELECT EXISTS(SELECT 1 FROM {table} WHERE company_id=$1 AND id=$2 AND status='active')"
+    );
     let exists = sqlx::query_scalar::<_, bool>(&query)
         .bind(company)
         .bind(id)
@@ -117,6 +119,18 @@ async fn reference(
     } else {
         Err(ApiError::BadRequest("operation reference not found"))
     }
+}
+
+/// Minimal, tenant-scoped choices for the operations forms; does not expose contact details.
+pub async fn options(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let context = authenticated_context(&state.pool, &headers).await?;
+    require_capability(&context, access::OPERATIONS_MANAGE)?;
+    let result = sqlx::query_scalar::<_, Value>("SELECT jsonb_build_object(        'clients',COALESCE((SELECT jsonb_agg(jsonb_build_object('id',id,'name',name) ORDER BY lower(name),id) FROM operations_clients WHERE company_id=$1 AND status='active'),'[]'::jsonb),        'branches',COALESCE((SELECT jsonb_agg(jsonb_build_object('id',id,'name',name) ORDER BY lower(name),id) FROM operations_branches WHERE company_id=$1 AND status='active'),'[]'::jsonb),        'members',COALESCE((SELECT jsonb_agg(jsonb_build_object('id',u.id,'name',u.full_name) ORDER BY lower(u.full_name),u.id) FROM company_memberships m JOIN users u ON u.id=m.user_id WHERE m.company_id=$1 AND m.employment_status='active' AND u.status='active'),'[]'::jsonb))")
+        .bind(context.company_id).fetch_one(&state.pool).await.map_err(database_error)?;
+    Ok(Json(result))
 }
 
 pub async fn save_client(
@@ -206,7 +220,7 @@ pub async fn save_project(
     )
     .await?;
     let id = Uuid::now_v7();
-    let code = format!("PRJ-{}", id.to_string()[..8].to_uppercase());
+    let code = format!("PRJ-{}", id.simple().to_string().to_uppercase());
     sqlx::query("INSERT INTO operations_projects(id,company_id,client_id,branch_id,manager_user_id,code,name,description) VALUES($1,$2,$3,$4,$5,$6,$7,$8)").bind(id).bind(context.company_id).bind(body.client_id).bind(body.branch_id).bind(body.manager_user_id).bind(&code).bind(body.name.trim()).bind(body.description.trim()).execute(&mut *tx).await.map_err(database_error)?;
     people::audit(
         &mut tx,

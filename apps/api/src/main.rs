@@ -460,6 +460,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/v1/admin/operations",
             get(operations::list).post(operations::save_project),
         )
+        .route("/v1/admin/operations/options", get(operations::options))
         .route(
             "/v1/admin/operations/clients",
             post(operations::save_client),

@@ -46,6 +46,40 @@ try {
 	const employee = (await call('/v1/admin/employees', admin.cookie, { full_name: 'Operations Employee', email, password: 'operations-test-password-123', employee_code: 'OPS-EMP', manager_user_id: admin.id }, 201)).body;
 	userIds.push(employee.id);
 	const worker = await call('/v1/auth/login', '', { email, password: 'operations-test-password-123' });
+	// Operations forms use tenant-scoped active choices and preserve selected relationships.
+	const client=(await call('/v1/admin/operations/clients',admin.cookie,{name:'Operations client'})).body;
+	const branch=(await call('/v1/admin/operations/branches',admin.cookie,{name:'Operations branch',kind:'site'})).body;
+	const otherClient=(await call('/v1/admin/operations/clients',foreign.cookie,{name:'Foreign client'})).body;
+	const choices=(await call('/v1/admin/operations/options',admin.cookie)).body;
+	assert(choices.clients.some((item:any)=>item.id===client.id));
+	assert(choices.branches.some((item:any)=>item.id===branch.id));
+	assert(choices.members.some((item:any)=>item.id===employee.id));
+	assert(!choices.clients.some((item:any)=>item.id===otherClient.id));
+	await call('/v1/admin/operations/options',worker.cookie,undefined,403);
+	const projectBody={name:'Linked project',client_id:client.id,branch_id:branch.id,manager_user_id:employee.id};
+	const project=(await call('/v1/admin/operations',admin.cookie,projectBody)).body;
+	const secondProject=(await call('/v1/admin/operations',admin.cookie,{...projectBody,name:'Second project'})).body;
+	assert.notEqual(project.code,secondProject.code);
+	const task=(await call('/v1/admin/operations/tasks',admin.cookie,{project_id:project.id,assigned_to:employee.id,title:'Assigned task',priority:'normal',due_on:null,checklist:[]})).body;
+	assert.equal(sql(`SELECT count(*) FROM operations_projects p JOIN operations_tasks t ON t.project_id=p.id WHERE p.id='${project.id}' AND p.client_id='${client.id}' AND p.branch_id='${branch.id}' AND p.manager_user_id='${employee.id}' AND t.id='${task.id}' AND t.assigned_to='${employee.id}'`),'1');
+	await call('/v1/admin/operations',admin.cookie,{...projectBody,client_id:otherClient.id},400);
+	sql(`UPDATE operations_clients SET status='inactive' WHERE id='${client.id}'`);
+	assert(!(await call('/v1/admin/operations/options',admin.cookie)).body.clients.some((item:any)=>item.id===client.id));
+	await call('/v1/admin/operations',admin.cookie,projectBody,400);
+	sql(`UPDATE operations_clients SET status='active' WHERE id='${client.id}'`);
+	sql(`UPDATE operations_branches SET status='inactive' WHERE id='${branch.id}'`);
+	assert(!(await call('/v1/admin/operations/options',admin.cookie)).body.branches.some((item:any)=>item.id===branch.id));
+	await call('/v1/admin/operations',admin.cookie,projectBody,400);
+	sql(`UPDATE operations_branches SET status='active' WHERE id='${branch.id}'`);
+
+	await call('/v1/admin/operations',admin.cookie,{...projectBody,manager_user_id:foreign.id},400);
+	sql(`UPDATE users SET status='suspended' WHERE id='${employee.id}'`);
+	assert(!(await call('/v1/admin/operations/options',admin.cookie)).body.members.some((item:any)=>item.id===employee.id));
+	await call('/v1/admin/operations',admin.cookie,projectBody,400);
+	await call('/v1/admin/operations/tasks',admin.cookie,{project_id:project.id,assigned_to:employee.id,title:'Inactive assignee',priority:'normal',due_on:null,checklist:[]},400);
+	sql(`UPDATE users SET status='active' WHERE id='${employee.id}'`);
+
+
 	sql(`INSERT INTO legacy_attendance_imports(company_id,source_label,source_company_id,source_attendance_id,source_user_id,user_id,source_timezone,source_record) VALUES ('${admin.company}','fixture',1,'sick-1','legacy-user','${employee.id}','Asia/Jakarta',jsonb_build_object('date','2026-02-03','status','sick','note','Sick leave fixture'))`);
 	sql(`INSERT INTO legacy_payroll_imports(company_id,source_label,source_company_id,source_payroll_id,source_user_id,user_id,source_year,source_month,source_status,source_record) VALUES ('${admin.company}','fixture',1,'published','legacy-user','${employee.id}',2025,1,'published','{"net_salary":"1234567890123.45"}'),('${admin.company}','fixture',1,'draft','legacy-user','${employee.id}',2025,2,'draft','{"net_salary":"1.00"}')`);
 	const historicalEmployee=(await call('/v1/payrolls?mine=true',worker.cookie)).body.historical_records;
@@ -955,7 +989,7 @@ try {
 } finally {
 	for (const company of companyIds) {
 		assert.match(company, /^[0-9a-f-]{36}$/);
-		sql(`BEGIN; DELETE FROM pos_stock_movements WHERE company_id='${company}'; DELETE FROM pos_sales WHERE company_id='${company}'; DELETE FROM pos_ledger_settings WHERE company_id='${company}'; DELETE FROM accounting_reconciliations WHERE company_id='${company}'; DELETE FROM accounting_journal_lines WHERE journal_id IN (SELECT id FROM accounting_journals WHERE company_id='${company}'); DELETE FROM legacy_payroll_imports WHERE company_id='${company}'; DELETE FROM legacy_attendance_imports WHERE company_id='${company}'; UPDATE employee_profiles SET division_id=NULL,job_title_id=NULL WHERE company_id='${company}'; DELETE FROM biometric_profiles WHERE company_id='${company}'; DELETE FROM hr_checklists WHERE company_id='${company}'; DELETE FROM hr_document_requests WHERE company_id='${company}'; DELETE FROM performance_goals WHERE company_id='${company}'; DELETE FROM asset_assignments WHERE company_id='${company}'; DELETE FROM assets WHERE company_id='${company}'; DELETE FROM announcements WHERE company_id='${company}'; DELETE FROM payroll_records WHERE company_id='${company}'; DELETE FROM payroll_periods WHERE company_id='${company}'; DELETE FROM workforce_requests WHERE company_id='${company}'; DELETE FROM employee_leave_entitlements WHERE company_id='${company}'; DELETE FROM organization_reference_data WHERE company_id='${company}'; DELETE FROM audit_events WHERE company_id='${company}'; COMMIT;`);
+		sql(`BEGIN; DELETE FROM operations_tasks WHERE company_id='${company}'; DELETE FROM operations_projects WHERE company_id='${company}'; DELETE FROM pos_stock_movements WHERE company_id='${company}'; DELETE FROM pos_sales WHERE company_id='${company}'; DELETE FROM pos_ledger_settings WHERE company_id='${company}'; DELETE FROM accounting_reconciliations WHERE company_id='${company}'; DELETE FROM accounting_journal_lines WHERE journal_id IN (SELECT id FROM accounting_journals WHERE company_id='${company}'); DELETE FROM legacy_payroll_imports WHERE company_id='${company}'; DELETE FROM legacy_attendance_imports WHERE company_id='${company}'; UPDATE employee_profiles SET division_id=NULL,job_title_id=NULL WHERE company_id='${company}'; DELETE FROM biometric_profiles WHERE company_id='${company}'; DELETE FROM hr_checklists WHERE company_id='${company}'; DELETE FROM hr_document_requests WHERE company_id='${company}'; DELETE FROM performance_goals WHERE company_id='${company}'; DELETE FROM asset_assignments WHERE company_id='${company}'; DELETE FROM assets WHERE company_id='${company}'; DELETE FROM announcements WHERE company_id='${company}'; DELETE FROM payroll_records WHERE company_id='${company}'; DELETE FROM payroll_periods WHERE company_id='${company}'; DELETE FROM workforce_requests WHERE company_id='${company}'; DELETE FROM employee_leave_entitlements WHERE company_id='${company}'; DELETE FROM organization_reference_data WHERE company_id='${company}'; DELETE FROM audit_events WHERE company_id='${company}'; COMMIT;`);
 		const tenantFiles=JSON.parse(sql(`SELECT COALESCE(json_agg(id),'[]') FROM private_files WHERE company_id='${company}'`));
 		const tenantCookie=company===companyIds[0]?adminCookie:foreignCookie;
 		for(const fileId of tenantFiles)await call(`/v1/files/${fileId}/delete`,tenantCookie,{},204);
