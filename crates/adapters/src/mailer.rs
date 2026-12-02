@@ -533,9 +533,24 @@ fn validate_address(address: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// MIME base64 lines must be at most 76 characters (RFC 2045 section 6.8).
+fn mime_base64(data: &[u8]) -> String {
+    let encoded = BASE64.encode(data);
+    let mut wrapped = String::with_capacity(encoded.len() + encoded.len() / 76 * 2);
+    for (index, chunk) in encoded.as_bytes().chunks(76).enumerate() {
+        if index > 0 {
+            wrapped.push_str("\r\n");
+        }
+        // Base64 is always ASCII.
+        wrapped.push_str(std::str::from_utf8(chunk).expect("base64 is ASCII"));
+    }
+    wrapped
+}
+
 pub fn format_mime_message(config: &MailConfig, message: &MailMessage, message_id: &str) -> String {
-    let boundary = "paspapan_mime_boundary_v1";
-    let mixed_boundary = "paspapan_mixed_boundary_v1";
+    // Per-message boundaries prevent user-supplied text from terminating a MIME part.
+    let boundary = format!("paspapan_alt_{}", uuid::Uuid::now_v7().simple());
+    let mixed_boundary = format!("paspapan_mixed_{}", uuid::Uuid::now_v7().simple());
     let from_name = sanitize_header(&config.from_name);
     let from_addr = sanitize_header(&config.from_address);
     let to_name = sanitize_header(&message.to_name);
@@ -545,16 +560,17 @@ pub fn format_mime_message(config: &MailConfig, message: &MailMessage, message_i
     let alternative = format!(
         "--{boundary}\r\n\
 Content-Type: text/plain; charset=utf-8\r\n\
-Content-Transfer-Encoding: 8bit\r\n\
+Content-Transfer-Encoding: base64\r\n\
 \r\n\
 {}\r\n\
 --{boundary}\r\n\
 Content-Type: text/html; charset=utf-8\r\n\
-Content-Transfer-Encoding: 8bit\r\n\
+Content-Transfer-Encoding: base64\r\n\
 \r\n\
 {}\r\n\
 --{boundary}--\r\n",
-        message.text_body, message.html_body
+        mime_base64(message.text_body.as_bytes()),
+        mime_base64(message.html_body.as_bytes())
     );
     if message.attachments.is_empty() {
         return format!(
@@ -570,7 +586,7 @@ Content-Type: multipart/alternative; boundary=\"{boundary}\"\r\n\
     }
     let attachments = message.attachments.iter().map(|attachment| {
         let filename = sanitize_header(&attachment.filename).replace('"', "_");
-        format!("--{mixed_boundary}\r\nContent-Type: {}; name=\"{}\"\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"{}\"\r\n\r\n{}\r\n", sanitize_header(&attachment.content_type), filename, filename, BASE64.encode(&attachment.bytes))
+        format!("--{mixed_boundary}\r\nContent-Type: {}; name=\"{}\"\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=\"{}\"\r\n\r\n{}\r\n", sanitize_header(&attachment.content_type), filename, filename, mime_base64(&attachment.bytes))
     }).collect::<String>();
     format!(
         "From: \"{from_name}\" <{from_addr}>\r\nTo: \"{to_name}\" <{to_addr}>\r\nSubject: {subject}\r\nMessage-ID: {message_id}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{mixed_boundary}\"\r\n\r\n--{mixed_boundary}\r\nContent-Type: multipart/alternative; boundary=\"{boundary}\"\r\n\r\n{alternative}{attachments}--{mixed_boundary}--\r\n"
@@ -653,7 +669,9 @@ mod tests {
             .await
             .expect("read eml");
         assert!(saved.contains("Subject: Instruksi Pemulihan Kata Sandi"));
-        assert!(saved.contains("https://paspapan.app/reset-password?token=abcd"));
+        let text = saved.split_once("Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n").unwrap().1.split_once("\r\n--paspapan_alt_").unwrap().0;
+        let decoded = String::from_utf8(BASE64.decode(text.replace("\r\n", "")).unwrap()).unwrap();
+        assert!(decoded.contains("https://paspapan.app/reset-password?token=abcd"));
         assert!(!saved.contains("\r\nBcc:"));
         assert_eq!(Mailer::spooled_messages_count(&temp_dir), 1);
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
@@ -719,6 +737,82 @@ mod tests {
                 .await
                 .unwrap_err()
                 .contains("MAIL_DRIVER")
+        );
+    }
+
+    #[tokio::test]
+    async fn smtp_transmits_large_attachment_with_valid_line_lengths() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read, mut write) = socket.into_split();
+            let mut reader = BufReader::new(read);
+            write.write_all(b"220 local test\r\n").await.unwrap();
+            let mut data = String::new();
+            let mut in_data = false;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap() == 0 {
+                    break;
+                }
+                if in_data {
+                    if line == ".\r\n" {
+                        write.write_all(b"250 accepted\r\n").await.unwrap();
+                        in_data = false;
+                    } else {
+                        assert!(line.len() <= 998, "SMTP line too long: {}", line.len());
+                        data.push_str(&line);
+                    }
+                } else if line.starts_with("EHLO ")
+                    || line.starts_with("MAIL FROM:")
+                    || line.starts_with("RCPT TO:")
+                {
+                    write.write_all(b"250 ok\r\n").await.unwrap();
+                } else if line == "DATA\r\n" {
+                    write.write_all(b"354 continue\r\n").await.unwrap();
+                    in_data = true;
+                } else if line == "QUIT\r\n" {
+                    break;
+                } else {
+                    panic!("unexpected SMTP command");
+                }
+            }
+            data
+        });
+        let mut config = webhook_test_config(String::new());
+        config.driver = MailDriver::Smtp;
+        config.smtp_host = "127.0.0.1".into();
+        config.smtp_port = port;
+        config.smtp_starttls = false;
+        let bytes: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
+        let mut message = build_password_reset_email(
+            "User",
+            "recipient@example.test",
+            "https://example.test/reset",
+            30,
+        );
+        message.text_body = "x".repeat(5_000);
+        message.attachments.push(MailAttachment {
+            filename: "report.pdf".into(),
+            content_type: "application/pdf".into(),
+            bytes: bytes.clone(),
+        });
+        assert_eq!(
+            Mailer::new(config).send(&message).await.unwrap().driver,
+            "smtp"
+        );
+        let data = server.await.unwrap();
+        let attachment = data
+            .split_once("Content-Disposition: attachment; filename=\"report.pdf\"\r\n\r\n")
+            .unwrap()
+            .1
+            .split_once("\r\n--paspapan_mixed_")
+            .unwrap()
+            .0;
+        assert_eq!(
+            BASE64.decode(attachment.replace("\r\n", "")).unwrap(),
+            bytes
         );
     }
 
@@ -871,6 +965,78 @@ mod tests {
                 .unwrap_err()
                 .contains("not configured")
         );
+    }
+
+    #[test]
+    fn mime_boundaries_cannot_be_predicted_from_user_content() {
+        let config = webhook_test_config(String::new());
+        let message = MailMessage {
+            to_name: "Fixture".into(),
+            to_address: "recipient@example.test".into(),
+            subject: "Message".into(),
+            text_body: "hello\r\n--paspapan_mime_boundary_v1\r\nspoof".into(),
+            html_body: "<p>hello</p>".into(),
+            attachments: vec![],
+        };
+        let first = format_mime_message(&config, &message, "<fixture@example.test>");
+        let second = format_mime_message(&config, &message, "<fixture@example.test>");
+        let get_boundary = |mime: &str| {
+            mime.split("boundary=\"")
+                .nth(1)
+                .unwrap()
+                .split('\"')
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        let boundary = get_boundary(&first);
+        assert_ne!(boundary, get_boundary(&second));
+        assert!(!message.text_body.contains(&boundary));
+        let encoded = first.split_once("Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n").unwrap().1.split_once("\r\n--paspapan_alt_").unwrap().0;
+        assert_eq!(
+            BASE64.decode(encoded.replace("\r\n", "")).unwrap(),
+            message.text_body.as_bytes()
+        );
+    }
+
+    #[test]
+    fn attachment_base64_is_wrapped_and_lossless_for_large_files() {
+        let bytes: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
+        let wrapped = mime_base64(&bytes);
+        assert!(
+            wrapped
+                .split("\r\n")
+                .all(|line| !line.is_empty() && line.len() <= 76)
+        );
+        let compact = wrapped.replace("\r\n", "");
+        assert_eq!(BASE64.decode(compact).unwrap(), bytes);
+        let config = webhook_test_config(String::new());
+        let message = MailMessage {
+            to_name: "Fixture".into(),
+            to_address: "recipient@example.test".into(),
+            subject: "Report".into(),
+            text_body: "See attachment".into(),
+            html_body: "<p>See attachment</p>".into(),
+            attachments: vec![MailAttachment {
+                filename: "report.pdf".into(),
+                content_type: "application/pdf".into(),
+                bytes: bytes.clone(),
+            }],
+        };
+        let mime = format_mime_message(&config, &message, "<fixture@example.test>");
+        let attachment = mime
+            .split_once("Content-Disposition: attachment; filename=\"report.pdf\"\r\n\r\n")
+            .unwrap()
+            .1
+            .split_once("\r\n--paspapan_mixed_")
+            .unwrap()
+            .0;
+        assert!(attachment.split("\r\n").all(|line| line.len() <= 76));
+        assert_eq!(
+            BASE64.decode(attachment.replace("\r\n", "")).unwrap(),
+            bytes
+        );
+        assert_eq!(mime_base64(b""), "");
     }
 
     #[test]
