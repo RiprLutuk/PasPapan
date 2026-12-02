@@ -1,4 +1,4 @@
-//! Deterministic local/demo fixtures. It resets only `local-demo` and `@local.test`.
+//! Deterministic local/demo fixtures. Only reserved demo identities are reset, atomically.
 use argon2::{
     Argon2, PasswordHasher,
     password_hash::{SaltString, rand_core::OsRng},
@@ -57,14 +57,59 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("paspapan-seed-local only accepts localhost databases".into());
     }
     let pool = paspapan_adapters::connect(&database_url).await?;
-    sqlx::query(RESET_SQL).execute(&pool).await?;
-    sqlx::query("DELETE FROM users WHERE email LIKE '%@local.test'")
-        .execute(&pool)
-        .await?;
     let mut tx = pool.begin().await?;
+    // Serialize seed runs and lock reserved identities before checking their ownership.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('paspapan-seed-local'))")
+        .execute(&mut *tx)
+        .await?;
+    let companies = sqlx::query_as::<_, (Uuid, String)>(
+        "SELECT id,slug FROM companies WHERE id=$1 OR slug='local-demo' FOR UPDATE",
+    )
+    .bind(id(COMPANY))
+    .fetch_all(&mut *tx)
+    .await?;
+    if companies
+        .iter()
+        .any(|(company_id, slug)| *company_id != id(COMPANY) || slug != "local-demo")
+    {
+        return Err("reserved demo company ID or slug is already used by another company".into());
+    }
+    let fixture_ids: Vec<Uuid> = ACCOUNTS
+        .iter()
+        .map(|(user_id, _, _, _, _)| id(user_id))
+        .collect();
+    let existing = sqlx::query_as::<_, (Uuid, String)>(
+        "SELECT id,email FROM users WHERE id=ANY($1) FOR UPDATE",
+    )
+    .bind(&fixture_ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    if existing.iter().any(|(user_id, email)| {
+        !ACCOUNTS.iter().any(|(fixture_id, _, fixture_email, _, _)| {
+            *user_id == id(fixture_id) && email.eq_ignore_ascii_case(fixture_email)
+        })
+    }) {
+        return Err("reserved demo user ID belongs to a different account".into());
+    }
+    let shared = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM company_memberships WHERE user_id=ANY($1) AND company_id<>$2)",
+    )
+    .bind(&fixture_ids)
+    .bind(id(COMPANY))
+    .fetch_one(&mut *tx)
+    .await?;
+    if shared {
+        return Err("demo user belongs to another company; refusing to reset".into());
+    }
+    sqlx::query(RESET_SQL).execute(&mut *tx).await?;
+    // Keep user rows to avoid cascading into references outside the demo tenant.
+    sqlx::query("DELETE FROM sessions WHERE user_id=ANY($1)")
+        .bind(&fixture_ids)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("INSERT INTO companies(id,name,slug,timezone) VALUES($1,'PasPapan Local Demo','local-demo','Asia/Jakarta')").bind(id(COMPANY)).execute(&mut *tx).await?;
     for (user_id, name, email, password, role) in ACCOUNTS {
-        sqlx::query("INSERT INTO users(id,email,password_hash,full_name,email_verified_at) VALUES($1,$2,$3,$4,NOW())")
+        sqlx::query("INSERT INTO users(id,email,password_hash,full_name,email_verified_at) VALUES($1,$2,$3,$4,NOW()) ON CONFLICT(id) DO UPDATE SET email=EXCLUDED.email,password_hash=EXCLUDED.password_hash,full_name=EXCLUDED.full_name,email_verified_at=EXCLUDED.email_verified_at,status='active',updated_at=now()")
             .bind(id(user_id)).bind(email).bind(password_hash(password)?).bind(name).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO company_memberships(company_id,user_id,role) VALUES($1,$2,$3)")
             .bind(id(COMPANY))

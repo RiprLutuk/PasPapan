@@ -29,6 +29,7 @@
         "podman:status": "bash scripts/podman-machine.sh status",
         "evidence:review": "bash scripts/collect-review-evidence.sh",
         "brand:build": "bun --cwd apps/web ../../scripts/build-brand-assets.mjs",
-        "brand:check": "node --test apps/web/tests/brand-assets.test.mjs"
+        "brand:check": "node --test apps/web/tests/brand-assets.test.mjs",
+        "test:seed": "bash scripts/test-demo-seed.sh"
     }
 }
